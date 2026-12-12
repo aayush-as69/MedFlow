@@ -5,9 +5,11 @@ if (!process.env.DATABASE_URL && !offline) {
   throw new Error("DATABASE_URL is required for drizzle-kit (see .env.example)");
 }
 
-export default {
+const config = {
   dialect: "postgresql",
   schema: "./src/db/schema.js",
   out: "./drizzle",
   dbCredentials: { url: process.env.DATABASE_URL },
 };
+
+export default config;

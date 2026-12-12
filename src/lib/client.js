@@ -20,7 +20,9 @@ export async function api(path, { method = "GET", body, idempotencyKey } = {}) {
   });
   const json = await res.json().catch(() => null);
   if (!res.ok) {
-    if (res.status === 401 && !path.startsWith("/auth/login") && typeof window !== "undefined") window.location.href = "/login";
+    // Outside React (no router here). A full reload on an expired session also drops every cached query.
+    // eslint-disable-next-line @next/next/no-location-assign-relative-destination
+    if (res.status === 401 && !path.startsWith("/auth/login") && typeof window !== "undefined") window.location.assign("/login");
     throw new ApiError(res.status, json?.error ?? { message: res.statusText });
   }
   return json;

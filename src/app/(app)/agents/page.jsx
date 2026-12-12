@@ -1,6 +1,7 @@
 "use client";
 import { zodResolver } from "@hookform/resolvers/zod";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
@@ -30,7 +31,9 @@ function StartDialog({ onClose }) {
   const tr = useApi("/transfers", { enabled: can("transfers:read") });
   const dc = useApi("/discharge", { enabled: can("discharge:read") });
   const act = useAction({ invalidate: ["/agents/executions"], success: (d) => `Workflow ${d.duplicate ? "already exists (idempotent)" : "started"}: ${d.execution.status.replaceAll("_", " ")}` });
-  const { register, handleSubmit, watch, formState: { errors } } = useForm({ resolver: zodResolver(schema), defaultValues: { kind: "BED_ASSIGNMENT", bedType: "STANDARD", requestRef: `REQ-${Date.now().toString(36).toUpperCase()}` } });
+  const [defaultValues] = useState(() => ({ kind: "BED_ASSIGNMENT", bedType: "STANDARD", requestRef: `REQ-${Date.now().toString(36).toUpperCase()}` }));
+  const router = useRouter();
+  const { register, handleSubmit, watch, formState: { errors } } = useForm({ resolver: zodResolver(schema), defaultValues });
   const kind = watch("kind");
   const local = (ms) => new Date(Date.now() + ms - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   const submit = (v) => {
@@ -40,7 +43,7 @@ function StartDialog({ onClose }) {
     if (v.kind === "STAFF_COVERAGE") params = { shiftId: v.shiftId };
     if (v.kind === "TRANSFER_COORDINATION") params = { transferId: v.transferId };
     if (v.kind === "DISCHARGE_COMPLETION") params = { dischargeId: v.dischargeId };
-    act.mutate({ path: "/agents/executions", idempotencyKey: idem, body: { kind: v.kind === "AUTO" ? undefined : v.kind, requestText: v.requestText ?? "", params } }, { onSuccess: (d) => { onClose(); window.location.href = `/agents/${d.execution.id}`; } });
+    act.mutate({ path: "/agents/executions", idempotencyKey: idem, body: { kind: v.kind === "AUTO" ? undefined : v.kind, requestText: v.requestText ?? "", params } }, { onSuccess: (d) => { onClose(); router.push(`/agents/${d.execution.id}`); } });
   };
   const wards = beds.data?.wards ?? [];
   return (

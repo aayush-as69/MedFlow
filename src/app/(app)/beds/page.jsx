@@ -24,7 +24,9 @@ function BedDialog({ bed, ward, onClose }) {
   const { can } = useMe();
   const idem = useMemo(() => crypto.randomUUID(), []);
   const act = useAction({ invalidate: ["/beds"], success: (d) => d?.message ?? "Done" });
-  const { register, handleSubmit, formState: { errors } } = useForm({ resolver: zodResolver(schema), defaultValues: { requestRef: `REQ-${Date.now().toString(36).toUpperCase()}`, bedType: "STANDARD" } });
+  // Lazy initial state: the generated reference is created once per dialog, not on every render.
+  const [defaultValues] = useState(() => ({ requestRef: `REQ-${Date.now().toString(36).toUpperCase()}`, bedType: "STANDARD" }));
+  const { register, handleSubmit, formState: { errors } } = useForm({ resolver: zodResolver(schema), defaultValues });
   const free = bed.status === "AVAILABLE" && !bed.reservation && !bed.assignment;
   const run = (p) => act.mutate(p, { onSuccess: onClose });
   return (
