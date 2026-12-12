@@ -66,7 +66,11 @@ export function useAction({ invalidate = [], success } = {}) {
     onSuccess: (data) => {
       for (const k of invalidate) qc.invalidateQueries({ queryKey: [k] });
       qc.invalidateQueries({ queryKey: ["/dashboard"] });
-      if (success) ui.toast(typeof success === "function" ? success(data) : success);
+      if (data?.status === "AWAITING_APPROVAL") {
+        // A manual action that needs a second person's approval was queued instead of committed.
+        qc.invalidateQueries({ queryKey: ["/approvals?status=PENDING"] });
+        ui.toast(data.message ?? "Sent for approval");
+      } else if (success) ui.toast(typeof success === "function" ? success(data) : success);
     },
     onError: (e) => {
       for (const k of invalidate) qc.invalidateQueries({ queryKey: [k] });

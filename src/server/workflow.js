@@ -9,7 +9,7 @@ import { ApiError, audit, getSettings, notFound, raiseNotification, userHasPermi
 import { ACTIVE_STATES, WORKFLOW_KINDS, WORKFLOW_TRANSITIONS } from "./constants";
 import { narrate } from "./llm";
 import {
-  advanceTransfer, assignStaff, cancelEquipmentReservation, completeDischargeLogistics, createTransfer, releaseReservation, reserveBed, reserveEquipment,
+  advanceTransfer, assignBed, assignStaff, cancelEquipmentReservation, completeDischargeLogistics, createTransfer, releaseReservation, reserveBed, reserveEquipment,
 } from "./commands";
 import { APPROVAL_PERMISSION, recordVerification, verifyAction, verifyEvidenceBackedFindings } from "./verification";
 
@@ -337,7 +337,9 @@ export async function decideApproval(ctx, approvalId, { decision, note }) {
     throw new ApiError(403, "FORBIDDEN", `Deciding this approval requires ${a.requiredPermission}`);
   }
   const settings = await getSettings(ctx.hospitalId);
-  if (settings["workflow.four_eyes"] && a.requestedBy && a.requestedBy === ctx.userId) {
+  const manual = !a.executionId;
+  // Manual approval requests exist only to get a second person's sign-off, so four-eyes always applies to them.
+  if ((manual || settings["workflow.four_eyes"]) && a.requestedBy && a.requestedBy === ctx.userId) {
     await audit(db, ctx, { action: "approval.denied", entityType: "approval_request", entityId: a.id, outcome: "DENIED", details: { reason: "four_eyes" } });
     throw new ApiError(403, "FOUR_EYES_REQUIRED", "The requester cannot approve their own workflow (four-eyes principle)");
   }
@@ -348,6 +350,7 @@ export async function decideApproval(ctx, approvalId, { decision, note }) {
     .returning();
   if (!upd.length) throw new ApiError(409, "ALREADY_DECIDED", "Approval was decided concurrently");
   await audit(db, ctx, { action: `approval.${decision.toLowerCase()}`, entityType: "approval_request", entityId: a.id, details: { executionId: a.executionId, actionType: a.actionType, note } });
+  if (manual) return { approval: upd[0], commit: decision === "APPROVED" ? await commitManualApproval(upd[0]) : null };
   const ex = await load(a.executionId);
   if (ex.status !== "AWAITING_APPROVAL") return { approval: upd[0], execution: ex };
   if (decision === "REJECTED") {
@@ -361,6 +364,24 @@ export async function decideApproval(ctx, approvalId, { decision, note }) {
     await runExecution(ex.id, ctx);
   }
   return { approval: upd[0], execution: await load(ex.id) };
+}
+
+// Commits a manual action once a different, authorised user approved it. The action is verified again at commit
+// time with the approval request as evidence, so a stale approval cannot force a change.
+async function commitManualApproval(ap) {
+  const p = ap.proposedAction?.params ?? {};
+  const cctx = { hospitalId: ap.hospitalId, userId: ap.requestedBy, actorLabel: `manual action approved by ${ap.decidedBy?.slice(0, 8)}`, source: "MANUAL", phase: "COMMIT" };
+  const approval = { approvalRequestId: ap.id };
+  let r;
+  switch (ap.actionType) {
+    case "ASSIGN_BED": r = await assignBed(cctx, { reservationId: p.reservationId, approval, approvalRequired: false }); break;
+    case "ASSIGN_STAFF": r = await assignStaff(cctx, { shiftId: p.shiftId, staffId: p.staffId, approval, approvalRequired: false }); break;
+    default: r = { ok: false, status: "REJECTED", codes: ["UNKNOWN_ACTION"] };
+  }
+  if (!r.ok) {
+    await raiseNotification(db, ap.hospitalId, { kind: "ALERT", severity: "WARNING", category: "APPROVAL", title: `Approved ${ap.actionType} not committed: ${(r.codes ?? []).slice(0, 2).join(", ")}`, body: "Commit-time verification failed after approval (state changed since the request).", entityType: "approval_request", entityId: ap.id, dedupeKey: `manual-commit-reject:${ap.id}` });
+  }
+  return { ok: r.ok, status: r.status, codes: r.codes ?? [], data: r.data ?? null, verification: r.verification ?? null };
 }
 
 /* ------------------------------------------------------------------ commit */

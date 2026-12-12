@@ -273,7 +273,9 @@ route("GET", "/approvals", { perm: "approvals:read" }, async (ctx) => {
   const rows = await db.select().from(S.approvalRequests).where(and(...conds)).orderBy(desc(S.approvalRequests.createdAt)).limit(limitOf(ctx.query, 100));
   const vids = rows.map((r) => r.verificationId).filter(Boolean);
   const vers = vids.length ? await db.select().from(S.verificationResults).where(inArray(S.verificationResults.id, vids)) : [];
-  return { approvals: rows.map((r) => ({ ...r, verification: vers.find((v) => v.id === r.verificationId) ?? null, canDecide: ctx.user.permissions.includes(r.requiredPermission) })) };
+  const fourEyes = (await getSettings(ctx.hospitalId))["workflow.four_eyes"];
+  const ownRequest = (r) => r.requestedBy === ctx.userId && (fourEyes || !r.executionId);
+  return { approvals: rows.map((r) => ({ ...r, verification: vers.find((v) => v.id === r.verificationId) ?? null, canDecide: ctx.user.permissions.includes(r.requiredPermission) && !ownRequest(r) })) };
 });
 route("POST", "/approvals/:id/decide", { perm: "approvals:decide" }, async (ctx) => {
   const b = parse(z.object({ decision: z.enum(["APPROVED", "REJECTED"]), note: z.string().max(300).optional() }), ctx.body);

@@ -151,14 +151,25 @@ describe("bed reservations: concurrency and verification", () => {
     assert.ok(made.length <= 2);
     for (const id of made) await beds.post(`/reservations/${id}/release`);
   });
-  it("assignment requires an authorized approver (beds:assign)", async () => {
+  it("assignment requires an authorized approver other than the requester (beds:assign)", async () => {
     const bed = await firstFreeBed("STANDARD", "SURG-1");
     const res = await beds.post(`/beds/${bed.id}/reserve`, { requestRef: `ASG-${uid()}`, requirement: { bedType: "STANDARD" } });
     assert.equal(res.status, 200);
     const denied = await nursing.post(`/reservations/${res.body.data.id}/assign`);
     assert.equal(denied.status, 403);
-    const ok = await beds.post(`/reservations/${res.body.data.id}/assign`);
+    // bed.require_assignment_approval is on by default: the coordinator's own permission is not an approval.
+    const queued = await beds.post(`/reservations/${res.body.data.id}/assign`);
+    assert.equal(queued.status, 202, JSON.stringify(queued.body));
+    assert.equal(queued.body.status, "AWAITING_APPROVAL");
+    const again202 = await beds.post(`/reservations/${res.body.data.id}/assign`);
+    assert.equal(again202.body.approvalRequest.id, queued.body.approvalRequest.id, "a repeated request reuses the pending approval");
+    const self = await beds.post(`/approvals/${queued.body.approvalRequest.id}/decide`, { decision: "APPROVED" });
+    assert.equal(self.status, 403);
+    assert.equal(self.body.error.code, "FOUR_EYES_REQUIRED");
+    const ok = await admin.post(`/approvals/${queued.body.approvalRequest.id}/decide`, { decision: "APPROVED" });
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.commit.ok, true, JSON.stringify(ok.body));
+    assert.ok(ok.body.commit.verification.reasons.some((r) => r.code === "APPROVAL_PRESENT"));
     const again = await beds.post(`/beds/${bed.id}/reserve`, { requestRef: `ASG2-${uid()}` });
     assert.equal(again.status, 409);
     await beds.patch(`/beds/${bed.id}/status`, { status: "CLEANING" });
@@ -187,13 +198,19 @@ describe("staff, equipment, discharge verification rules (manual path)", () => {
     assert.ok([409, 422].includes(r.status));
     assert.ok(r.body.error.details.verification.reasons.some((x) => x.code === "QUALIFICATION_MISSING"));
   });
-  it("staff: supervisor approval path commits a qualified, conflict-free assignment", async () => {
+  it("staff: supervisor approval comes from a second user, then the assignment commits", async () => {
     const { body } = await nursing.get("/staff");
     const icuOpen = body.shifts.find((s) => s.wardCode === "ICU-1" && s.status === "OPEN" && s.requiresSupervisorApproval);
     const stf13 = body.staff.find((s) => s.employeeCode === "STF-013");
     const r = await nursing.post(`/shifts/${icuOpen.id}/assign`, { staffId: stf13.id });
-    assert.equal(r.status, 200, JSON.stringify(r.body));
-    assert.equal(r.body.data.status, "ASSIGNED");
+    assert.equal(r.status, 202, JSON.stringify(r.body));
+    assert.equal(r.body.approvalRequest.requiredPermission, "staff:approve");
+    const own = (await nursing.get("/approvals?status=PENDING")).body.approvals.find((a) => a.id === r.body.approvalRequest.id);
+    assert.equal(own.canDecide, false, "the requester cannot decide their own request");
+    const ok = await admin.post(`/approvals/${r.body.approvalRequest.id}/decide`, { decision: "APPROVED" });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.commit.ok, true, JSON.stringify(ok.body));
+    assert.equal(ok.body.commit.data.status, "ASSIGNED");
   });
   it("equipment: maintenance-restricted unit cannot be reserved (scenario B manual equivalent)", async () => {
     const { body } = await equipment.get("/equipment");

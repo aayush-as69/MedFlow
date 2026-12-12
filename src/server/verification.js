@@ -86,9 +86,7 @@ async function resolveApprover(executor, hospitalId, approval) {
     }
     return { kind: "approved", userId: a.decidedBy, evidence: [ev("approval_requests", a.id, "status", "APPROVED"), ev("users", a.decidedBy, "decided_by", null)], approvalRequest: a };
   }
-  if (approval.approvedByUserId) {
-    return { kind: "approved", userId: approval.approvedByUserId, evidence: [ev("users", approval.approvedByUserId, "approved_by", null)] };
-  }
+  // Approvals are only accepted from a decided approval request. A bare user id is never trusted as an approval.
   return { kind: "none" };
 }
 
@@ -100,6 +98,7 @@ async function checkApproval(rep, executor, hospitalId, approval, permission, { 
   if (who.kind === "invalid") return rep.review("APPROVAL_INVALID", who.message, who.evidence);
   const ok = await userHasPermission(executor, who.userId, permission);
   if (!ok) return rep.fail("APPROVER_NOT_AUTHORIZED", `Approving user lacks permission ${permission}`, who.evidence);
+  rep.approverUserId = who.userId;
   return rep.pass("APPROVAL_PRESENT", `${label} recorded by user holding ${permission}`, who.evidence);
 }
 
@@ -247,7 +246,10 @@ export async function verifyStaff(executor, p) {
   if (shift.requiresSupervisorApproval) {
     const who = await resolveApprover(executor, hospitalId, approval);
     if (who.kind === "deferred") rep.info("SUPERVISOR_APPROVAL_DEFERRED", "Supervisor approval enforced at the approval gate");
-    else if (who.kind === "approved" && (await userHasPermission(executor, who.userId, "staff:approve"))) rep.pass("SUPERVISOR_APPROVED", "Supervisor approval recorded", who.evidence);
+    else if (who.kind === "approved" && (await userHasPermission(executor, who.userId, "staff:approve"))) {
+      rep.approverUserId = who.userId;
+      rep.pass("SUPERVISOR_APPROVED", "Supervisor approval recorded", who.evidence);
+    }
     else rep.review("SUPERVISOR_APPROVAL_REQUIRED", "Shift requires supervisor approval (staff:approve) which is not present", [ev("staff_shifts", shift.id, "requires_supervisor_approval", true)]);
   }
   rep.meta = { shift, member };

@@ -74,9 +74,15 @@ function StartDialog({ onClose }) {
   );
 }
 
+function approvalOutcome(d) {
+  if (d.execution) return `Approval recorded; workflow is ${d.execution.status.replaceAll("_", " ")}`;
+  if (!d.commit) return "Approval rejected; nothing was committed";
+  return d.commit.ok ? "Approved and committed" : `Approved, but not committed: ${d.commit.codes.join(", ") || d.commit.status}`;
+}
+
 function Approvals() {
   const q = useApi("/approvals?status=PENDING", { poll: 10000 });
-  const act = useAction({ invalidate: ["/approvals?status=PENDING", "/agents/executions"], success: (d) => `Approval recorded; workflow is ${d.execution.status.replaceAll("_", " ")}` });
+  const act = useAction({ invalidate: ["/approvals?status=PENDING", "/agents/executions"], success: approvalOutcome });
   return (
     <Card title="Human approval queue" pad={false}>
       <Data q={q} isEmpty={(d) => d.approvals.length === 0} empty={<Empty title="No approvals waiting" />}>
@@ -86,7 +92,7 @@ function Approvals() {
               <li key={a.id} className="tr px-4 py-3 text-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div><span className="mono font-semibold">{a.actionType}</span> {a.needsEnhancedReview && <Badge tone="amber">enhanced review</Badge>}
-                    <div className="muted text-xs">Requires <span className="mono">{a.requiredPermission}</span> · <Link className="underline" href={`/agents/${a.executionId}`}>inspect workflow {short(a.executionId)}</Link> · verification <StatusBadge status={a.verification?.status ?? "—"} /></div></div>
+                    <div className="muted text-xs">Requires <span className="mono">{a.requiredPermission}</span> · {a.executionId ? <Link className="underline" href={`/agents/${a.executionId}`}>inspect workflow {short(a.executionId)}</Link> : <span>manual action</span>} · verification <StatusBadge status={a.verification?.status ?? "—"} /></div></div>
                   <div className="flex gap-2">
                     <button className="btn btn-primary btn-sm" disabled={!a.canDecide || act.isPending} title={a.canDecide ? "" : "Your role cannot decide this approval"} onClick={() => act.mutate({ path: `/approvals/${a.id}/decide`, body: { decision: "APPROVED" } })}>Approve</button>
                     <button className="btn btn-sm" disabled={!a.canDecide || act.isPending} onClick={() => act.mutate({ path: `/approvals/${a.id}/decide`, body: { decision: "REJECTED" } })}>Reject</button>
