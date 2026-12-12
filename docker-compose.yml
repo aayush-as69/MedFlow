@@ -15,6 +15,7 @@ services:
       db: { condition: service_healthy }
     environment:
       DATABASE_URL: postgresql://postgres:postgres@db:5432/app_db
+      # This compose file is a local demo stack. Remove both lines (or set them to "false") for anything else.
       MEDFLOW_AUTO_SEED: "true"
       MEDFLOW_DEMO_MODE: "true"
     ports: ["3000:3000"]

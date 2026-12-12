@@ -1,6 +1,7 @@
-// Browser smoke/e2e test (Playwright). Not a project dependency: run with
-//   npm i -D playwright && npx playwright install chromium
-//   BASE_URL=http://127.0.0.1:3111 node tests/e2e/smoke.mjs
+// Browser smoke/e2e test (Playwright, a dev dependency). Needs a server started in demo mode
+// (MEDFLOW_DEMO_MODE=true, MEDFLOW_AUTO_SEED=true). Run with:
+//   npx playwright install chromium
+//   BASE_URL=http://127.0.0.1:3111 npm run test:e2e
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 
@@ -103,6 +104,9 @@ async function session(email) {
   await bc.page.selectOption("dialog select >> nth=0", "BED_ASSIGNMENT");
   await bc.page.click("dialog button:has-text('Start workflow')");
   await bc.page.waitForURL(/\/agents\/[0-9a-f-]{36}/, { timeout: 20000 });
+  // The app navigates client-side and the success toast also says "AWAITING APPROVAL",
+  // so wait for the execution page itself (its dependency graph) before checking.
+  await bc.page.waitForSelector("svg[aria-label='Task dependency graph']", { timeout: 20000 }).catch(() => {});
   await bc.page.waitForSelector("text=AWAITING APPROVAL");
   const url = bc.page.url();
   check("approval flow: workflow reaches AWAITING_APPROVAL with dependency graph", (await bc.page.locator("svg[aria-label='Task dependency graph']").count()) === 1);

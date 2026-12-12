@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { db } from "../db";
 import {
   auditEvents,
+  bedReservations,
+  beds,
   notifications,
   permissions,
   rolePermissions,
@@ -11,7 +13,7 @@ import {
   systemSettings,
   users,
 } from "../db/schema";
-import { DEFAULT_SETTINGS } from "./constants";
+import { DEFAULT_SETTINGS, checkSettingValue } from "./constants";
 
 /* ------------------------------------------------------------------ errors */
 export class ApiError extends Error {
@@ -79,8 +81,25 @@ export async function raiseNotification(executor, hospitalId, n) {
 export async function getSettings(hospitalId, executor) {
   const rows = await (executor ?? db).select().from(systemSettings).where(eq(systemSettings.hospitalId, hospitalId));
   const out = { ...DEFAULT_SETTINGS };
-  for (const r of rows) out[r.key] = r.value;
+  // A value saved before the current limits existed (or written straight to the table) falls back to the default.
+  for (const r of rows) if (r.key in DEFAULT_SETTINGS && !checkSettingValue(r.key, r.value, { isDemo: true })) out[r.key] = r.value;
   return out;
+}
+
+// Demo mode publishes a shared password for the synthetic demo users, so it is off unless explicitly turned on.
+export const demoModeOn = () => process.env.MEDFLOW_DEMO_MODE === "true";
+export const autoSeedOn = () => process.env.MEDFLOW_AUTO_SEED === "true";
+
+/* ---------------------------------------------------------- reservations */
+// A bed hold counts only until its expires_at. Reads use liveBedReservation; writers call
+// expireBedReservations first so an old hold cannot block a new one through the one-active-per-bed index.
+export const liveBedReservation = () =>
+  and(eq(bedReservations.status, "ACTIVE"), or(isNull(bedReservations.expiresAt), gt(bedReservations.expiresAt, sql`now()`)));
+
+export async function expireBedReservations(executor, hospitalId, { wardId } = {}) {
+  const conds = [eq(bedReservations.hospitalId, hospitalId), eq(bedReservations.status, "ACTIVE"), lte(bedReservations.expiresAt, sql`now()`)];
+  if (wardId) conds.push(inArray(bedReservations.bedId, (executor ?? db).select({ id: beds.id }).from(beds).where(eq(beds.wardId, wardId))));
+  return (executor ?? db).update(bedReservations).set({ status: "EXPIRED", updatedAt: new Date() }).where(and(...conds)).returning({ id: bedReservations.id });
 }
 
 /* --------------------------------------------------------------- passwords */

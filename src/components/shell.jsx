@@ -5,7 +5,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { api, useApi, useMe } from "../lib/client";
 import { Badge, ErrorBox, Spinner } from "./ui";
 
@@ -25,13 +25,20 @@ const NAV = [
   { href: "/demo", label: "Demo Lab", icon: FlaskConical, perm: "demo:manage" },
 ];
 
+// The theme lives on <html class="dark">; read it as an external store so the server render and the first
+// client render agree (light), and the button follows the class without an effect that sets state.
+const subscribeTheme = (cb) => {
+  const mo = new MutationObserver(cb);
+  mo.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+  return () => mo.disconnect();
+};
+const readTheme = () => document.documentElement.classList.contains("dark");
+
 export function ThemeToggle() {
-  const [dark, setDark] = useState(false);
-  useEffect(() => setDark(document.documentElement.classList.contains("dark")), []);
+  const dark = useSyncExternalStore(subscribeTheme, readTheme, () => false);
   return (
     <button className="btn btn-sm" aria-label={dark ? "Switch to light theme" : "Switch to dark theme"} onClick={() => {
       const next = !dark;
-      setDark(next);
       document.documentElement.classList.toggle("dark", next);
       localStorage.setItem("medflow-theme", next ? "dark" : "light");
     }}>
@@ -45,9 +52,11 @@ export function AppShell({ children }) {
   const pathname = usePathname();
   const router = useRouter();
   const qc = useQueryClient();
-  const [open, setOpen] = useState(false);
+  // The mobile menu remembers which page it was opened on, so it closes by itself after navigating.
+  const [openOn, setOpenOn] = useState(null);
+  const open = openOn === pathname;
+  const setOpen = (v) => setOpenOn(v ? pathname : null);
   const alerts = useApi("/dashboard", { poll: 30000, enabled: !!me && can("dashboard:read") });
-  useEffect(() => setOpen(false), [pathname]);
 
   if (isLoading) return <div className="min-h-screen"><Spinner label="Checking session" /></div>;
   if (isError) return <ErrorBox error={error} />;

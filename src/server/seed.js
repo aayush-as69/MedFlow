@@ -3,7 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import { db } from "../db";
 import * as S from "../db/schema";
 import { DEMO_PASSWORD, PERMISSIONS, ROLES } from "./constants";
-import { hashPassword } from "./core";
+import { autoSeedOn, hashPassword } from "./core";
 import { scanAlerts } from "./alerts";
 
 export const DEMO_HOSPITAL_CODE = "MFD-DEMO";
@@ -45,8 +45,11 @@ export async function wipeDemoHospital(tx, hospitalId) {
     sql`delete from staff_shifts where hospital_id = ${h}`, sql`delete from staff where hospital_id = ${h}`,
     sql`delete from bed_assignments where hospital_id = ${h}`, sql`delete from bed_reservations where hospital_id = ${h}`,
     sql`delete from beds where hospital_id = ${h}`, sql`delete from wards where hospital_id = ${h}`, sql`delete from departments where hospital_id = ${h}`,
+    // system_settings.updated_by points at users, so settings go first; otherwise a reset fails after any
+    // settings change.
+    sql`delete from system_settings where hospital_id = ${h}`,
     sql`delete from sessions where user_id in (select id from users where hospital_id = ${h})`,
-    sql`delete from users where hospital_id = ${h}`, sql`delete from system_settings where hospital_id = ${h}`,
+    sql`delete from users where hospital_id = ${h}`,
   ];
   for (const s of stmts) await tx.execute(s);
 }
@@ -224,7 +227,7 @@ async function seedTx({ reset }) {
 let seeding = null;
 export async function ensureSeeded() {
   const [{ n }] = (await db.execute(sql`select count(*)::int as n from hospitals`)).rows.map((r) => ({ n: r.n }));
-  if (n > 0 || process.env.MEDFLOW_AUTO_SEED === "false") return false;
+  if (n > 0 || !autoSeedOn()) return false;
   seeding ??= seedDemo().finally(() => { seeding = null; });
   await seeding;
   return true;

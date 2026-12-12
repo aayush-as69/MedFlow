@@ -1,5 +1,7 @@
 # Demo
 
+Demo mode is off by default. Start the app with `MEDFLOW_AUTO_SEED=true` and `MEDFLOW_DEMO_MODE=true` (the bundled `docker-compose.yml` sets both) to use it. With demo mode off, the sign-in page hides the demo accounts and the demo users cannot sign in, even if the demo hospital is still in the database.
+
 Demo hospital `MFD-DEMO` ("SYNTHETIC DEMO DATA") is created on first request (6 wards, 68 beds (67 active), 14 staff, 29 equipment units, 6 transfers, 6 discharge cases, deliberate bottlenecks). No patient names or identifiers exist; cases use opaque references such as `DC-1004`. Admin → Demo Lab → *Reset demo data* recreates it deterministically (relative to the current time).
 
 Accounts (password `medflow-demo`): admin@, beds@, nursing@, equipment@, transfers@, discharge@, auditor@`demo.medflow.test`.

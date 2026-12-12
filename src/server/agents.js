@@ -8,8 +8,11 @@ import {
   bedAssignments, bedReservations, beds, dischargeAuthorizations, dischargeTasks, equipment, equipmentMaintenance,
   equipmentReservations, staff, staffQualifications, staffShifts, transferApprovals, transferRequests, wards,
 } from "../db/schema";
-import { getSettings } from "./core";
+import { expireBedReservations, getSettings } from "./core";
 import { computeMetrics } from "./metrics";
+import { interpretRequest } from "./intent";
+
+export { interpretRequest };
 
 export const ACTION_TYPES = ["RESERVE_BED", "ASSIGN_BED", "RESERVE_EQUIPMENT", "ASSIGN_STAFF", "CREATE_TRANSFER", "ADVANCE_TRANSFER", "COMPLETE_DISCHARGE_LOGISTICS"];
 
@@ -61,6 +64,7 @@ const ref = (table, id, field, value) => ({ table, id: id ?? null, field: field 
 /* --------------------------------------------------------------- bed agent */
 async function bedAgent({ hospitalId, params, faults }, tools) {
   const req = params.requirement ?? {};
+  await expireBedReservations(db, hospitalId);
   const free = await tools.call("list_available_beds", { wardId: req.wardId ?? null }, () =>
     db.select({ bed: beds, ward: wards }).from(beds).innerJoin(wards, eq(wards.id, beds.wardId))
       .where(and(eq(beds.hospitalId, hospitalId), eq(beds.status, "AVAILABLE"), eq(beds.isActive, true), isNull(beds.deletedAt), noReservation, noAssignment)),
@@ -245,20 +249,6 @@ export async function opsAgent({ hospitalId }, tools) {
 export const AGENTS = { bed_agent: bedAgent, staff_agent: staffAgent, equipment_agent: equipmentAgent, transfer_agent: transferAgent, discharge_agent: dischargeAgent, ops_agent: opsAgent };
 
 /* --------------------------------------------------------------- supervisor */
-const KEYWORDS = [
-  [/discharg/i, "DISCHARGE_COMPLETION"],
-  [/transfer|handoff/i, "TRANSFER_COORDINATION"],
-  [/bed|ward|admission/i, "BED_ASSIGNMENT"],
-  [/equipment|ventilator|pump|wheelchair|monitor|infusion/i, "EQUIPMENT_ALLOCATION"],
-  [/staff|shift|roster|coverage|nurse/i, "STAFF_COVERAGE"],
-];
-
-export function interpretRequest(kind, text) {
-  if (kind) return { kind, method: "explicit", confidence: 1 };
-  for (const [re, k] of KEYWORDS) if (re.test(text ?? "")) return { kind: k, method: "keyword", confidence: 0.7 };
-  return { kind: "OPS_REVIEW", method: "default", confidence: 0.5 };
-}
-
 const PRIMARY = { BED_ASSIGNMENT: "bed_agent", EQUIPMENT_ALLOCATION: "equipment_agent", STAFF_COVERAGE: "staff_agent", TRANSFER_COORDINATION: "transfer_agent", DISCHARGE_COMPLETION: "discharge_agent" };
 
 // Task graph with explicit dependencies. Independent tasks run in parallel.

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { ZodError } from "zod";
 import { ApiError, SESSION_COOKIE, audit, authenticate, rateLimit } from "./core";
+import { clientIp } from "./client-ip";
 
 const routes = [];
 
@@ -34,7 +35,6 @@ function errorResponse(e, requestId) {
   if (e instanceof ApiError) {
     return NextResponse.json({ error: { code: e.code, message: e.message, details: e.details ?? null, requestId } }, { status: e.status });
   }
-  // eslint-disable-next-line no-console
   console.error(JSON.stringify({ level: "error", requestId, message: String(e?.message ?? e), stack: String(e?.stack ?? "").split("\n").slice(0, 4) }));
   return NextResponse.json({ error: { code: "INTERNAL_ERROR", message: "Unexpected server error", requestId } }, { status: 500 });
 }
@@ -45,7 +45,7 @@ export async function dispatch(req, paramsPromise) {
   const { path = [] } = await paramsPromise;
   const pathname = "/" + path.join("/");
   const method = req.method;
-  const ip = (req.headers.get("x-forwarded-for") ?? "local").split(",")[0].trim();
+  const ip = clientIp(req);
   let user = null;
   try {
     const found = routes.find((r) => r.method === method && r.re.test(pathname));
@@ -119,7 +119,6 @@ export async function dispatch(req, paramsPromise) {
     res.headers.set("cache-control", "no-store");
     return res;
   } finally {
-    // eslint-disable-next-line no-console
     console.log(JSON.stringify({ level: "info", msg: "http", requestId, method, path: pathname, userId: user?.userId ?? null, ms: Date.now() - started }));
   }
 }

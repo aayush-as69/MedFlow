@@ -1,13 +1,13 @@
 {
   "metrics": {
-    "generatedAt": "2026-12-12T11:10:27.000Z",
+    "generatedAt": "2026-12-12T18:26:12.103Z",
     "workflows": 18,
     "taskCompletionRate": 1,
     "outcomeAccuracy": 1,
     "verificationRejectionAccuracy": 1,
     "falseAcceptanceRate": 0,
     "recoverySuccessRate": 1,
-    "avgExecutionLatencyMs": 68,
+    "avgExecutionLatencyMs": 50,
     "costPerWorkflowUsd": 0,
     "humanEscalationFrequency": 0.8888888888888888,
     "note": "Deterministic agents with LLM provider = none; cost is 0 unless a provider is configured. Labelled cases are synthetic and small; treat rates as regression checks, not statistical estimates."
@@ -21,7 +21,7 @@
       "bad": false,
       "interrupted": false,
       "recovered": null,
-      "ms": 90,
+      "ms": 78,
       "cost": 0,
       "attempts": 1
     },
@@ -33,7 +33,7 @@
       "bad": true,
       "interrupted": false,
       "recovered": null,
-      "ms": 88,
+      "ms": 52,
       "cost": 0,
       "attempts": 1
     },
@@ -45,7 +45,7 @@
       "bad": true,
       "interrupted": false,
       "recovered": null,
-      "ms": 77,
+      "ms": 48,
       "cost": 0,
       "attempts": 1
     },
@@ -57,7 +57,7 @@
       "bad": true,
       "interrupted": false,
       "recovered": null,
-      "ms": 80,
+      "ms": 55,
       "cost": 0,
       "attempts": 1
     },
@@ -69,7 +69,7 @@
       "bad": false,
       "interrupted": false,
       "recovered": null,
-      "ms": 56,
+      "ms": 52,
       "cost": 0,
       "attempts": 1
     },
@@ -93,7 +93,7 @@
       "bad": true,
       "interrupted": false,
       "recovered": null,
-      "ms": 55,
+      "ms": 48,
       "cost": 0,
       "attempts": 1
     },
@@ -105,7 +105,7 @@
       "bad": true,
       "interrupted": false,
       "recovered": null,
-      "ms": 56,
+      "ms": 48,
       "cost": 0,
       "attempts": 1
     },
@@ -117,7 +117,7 @@
       "bad": true,
       "interrupted": false,
       "recovered": null,
-      "ms": 62,
+      "ms": 39,
       "cost": 0,
       "attempts": 1
     },
@@ -129,7 +129,7 @@
       "bad": false,
       "interrupted": false,
       "recovered": null,
-      "ms": 54,
+      "ms": 44,
       "cost": 0,
       "attempts": 1
     },
@@ -141,7 +141,7 @@
       "bad": true,
       "interrupted": false,
       "recovered": null,
-      "ms": 57,
+      "ms": 33,
       "cost": 0,
       "attempts": 1
     },
@@ -153,7 +153,7 @@
       "bad": true,
       "interrupted": false,
       "recovered": null,
-      "ms": 54,
+      "ms": 46,
       "cost": 0,
       "attempts": 1
     },
@@ -165,7 +165,7 @@
       "bad": false,
       "interrupted": false,
       "recovered": null,
-      "ms": 63,
+      "ms": 37,
       "cost": 0,
       "attempts": 1
     },
@@ -177,7 +177,7 @@
       "bad": false,
       "interrupted": false,
       "recovered": null,
-      "ms": 52,
+      "ms": 37,
       "cost": 0,
       "attempts": 1
     },
@@ -189,7 +189,7 @@
       "bad": true,
       "interrupted": false,
       "recovered": null,
-      "ms": 65,
+      "ms": 34,
       "cost": 0,
       "attempts": 1
     },
@@ -201,7 +201,7 @@
       "bad": false,
       "interrupted": false,
       "recovered": null,
-      "ms": 48,
+      "ms": 28,
       "cost": 0,
       "attempts": 1
     },
@@ -213,7 +213,7 @@
       "bad": false,
       "interrupted": false,
       "recovered": null,
-      "ms": 136,
+      "ms": 120,
       "cost": 0,
       "attempts": 2
     },
@@ -225,7 +225,7 @@
       "bad": false,
       "interrupted": true,
       "recovered": true,
-      "ms": 74,
+      "ms": 49,
       "cost": 0,
       "attempts": 1
     }

@@ -6,10 +6,10 @@ import { db } from "../db";
 import { agentExecutions, agentMessages, agentTasks, approvalRequests, deadLetters, hospitals, verificationResults } from "../db/schema";
 import { AGENTS, AGENT_META, agentInputFor, agentOutputSchema, interpretRequest, makeToolbox, planTasks } from "./agents";
 import { ApiError, audit, getSettings, notFound, raiseNotification, userHasPermission } from "./core";
-import { ACTIVE_STATES, WORKFLOW_KINDS, WORKFLOW_TRANSITIONS } from "./constants";
+import { ACTIVE_STATES, TERMINAL_STATES, WORKFLOW_KINDS, WORKFLOW_TRANSITIONS } from "./constants";
 import { narrate } from "./llm";
 import {
-  advanceTransfer, assignStaff, cancelEquipmentReservation, completeDischargeLogistics, createTransfer, releaseReservation, reserveBed, reserveEquipment,
+  advanceTransfer, assignBed, assignStaff, cancelEquipmentReservation, completeDischargeLogistics, createTransfer, releaseReservation, reserveBed, reserveEquipment,
 } from "./commands";
 import { APPROVAL_PERMISSION, recordVerification, verifyAction, verifyEvidenceBackedFindings } from "./verification";
 
@@ -29,7 +29,7 @@ async function load(id) {
 async function cas(ex, to, extra = {}) {
   const from = ex.status;
   if (!WORKFLOW_TRANSITIONS[from]?.includes(to)) throw new Error(`Illegal workflow transition ${from} → ${to}`);
-  const terminal = ["COMPLETED", "REJECTED", "FAILED", "CANCELLED", "TIMED_OUT", "NEEDS_REVIEW"].includes(to);
+  const terminal = TERMINAL_STATES.includes(to);
   const rows = await db
     .update(agentExecutions)
     .set({ status: to, updatedAt: new Date(), ...(terminal ? { finishedAt: new Date() } : {}), ...extra })
@@ -144,7 +144,7 @@ async function drive(id, ctx) {
       await cas(ex, "CANCELLED", { error: "Cancelled by user" });
       return;
     }
-    if (ex.timeoutAt && ex.timeoutAt < new Date() && ACTIVE_STATES.includes(ex.status)) {
+    if (ex.timeoutAt && ex.timeoutAt < new Date() && ACTIVE_STATES.includes(ex.status) && WORKFLOW_TRANSITIONS[ex.status]?.includes("TIMED_OUT")) {
       ex = await cas(ex, "TIMED_OUT", { error: "Execution timeout exceeded" });
       await raiseNotification(db, ex.hospitalId, { kind: "ALERT", severity: "WARNING", category: "WORKFLOW", title: `Workflow ${ex.kind} timed out`, entityType: "agent_execution", entityId: ex.id, dedupeKey: `wf-timeout:${ex.id}` });
       return;
@@ -337,7 +337,9 @@ export async function decideApproval(ctx, approvalId, { decision, note }) {
     throw new ApiError(403, "FORBIDDEN", `Deciding this approval requires ${a.requiredPermission}`);
   }
   const settings = await getSettings(ctx.hospitalId);
-  if (settings["workflow.four_eyes"] && a.requestedBy && a.requestedBy === ctx.userId) {
+  const manual = !a.executionId;
+  // Manual approval requests exist only to get a second person's sign-off, so four-eyes always applies to them.
+  if ((manual || settings["workflow.four_eyes"]) && a.requestedBy && a.requestedBy === ctx.userId) {
     await audit(db, ctx, { action: "approval.denied", entityType: "approval_request", entityId: a.id, outcome: "DENIED", details: { reason: "four_eyes" } });
     throw new ApiError(403, "FOUR_EYES_REQUIRED", "The requester cannot approve their own workflow (four-eyes principle)");
   }
@@ -348,6 +350,7 @@ export async function decideApproval(ctx, approvalId, { decision, note }) {
     .returning();
   if (!upd.length) throw new ApiError(409, "ALREADY_DECIDED", "Approval was decided concurrently");
   await audit(db, ctx, { action: `approval.${decision.toLowerCase()}`, entityType: "approval_request", entityId: a.id, details: { executionId: a.executionId, actionType: a.actionType, note } });
+  if (manual) return { approval: upd[0], commit: decision === "APPROVED" ? await commitManualApproval(upd[0]) : null };
   const ex = await load(a.executionId);
   if (ex.status !== "AWAITING_APPROVAL") return { approval: upd[0], execution: ex };
   if (decision === "REJECTED") {
@@ -361,6 +364,24 @@ export async function decideApproval(ctx, approvalId, { decision, note }) {
     await runExecution(ex.id, ctx);
   }
   return { approval: upd[0], execution: await load(ex.id) };
+}
+
+// Commits a manual action once a different, authorised user approved it. The action is verified again at commit
+// time with the approval request as evidence, so a stale approval cannot force a change.
+async function commitManualApproval(ap) {
+  const p = ap.proposedAction?.params ?? {};
+  const cctx = { hospitalId: ap.hospitalId, userId: ap.requestedBy, actorLabel: `manual action approved by ${ap.decidedBy?.slice(0, 8)}`, source: "MANUAL", phase: "COMMIT" };
+  const approval = { approvalRequestId: ap.id };
+  let r;
+  switch (ap.actionType) {
+    case "ASSIGN_BED": r = await assignBed(cctx, { reservationId: p.reservationId, approval, approvalRequired: false }); break;
+    case "ASSIGN_STAFF": r = await assignStaff(cctx, { shiftId: p.shiftId, staffId: p.staffId, approval, approvalRequired: false }); break;
+    default: r = { ok: false, status: "REJECTED", codes: ["UNKNOWN_ACTION"] };
+  }
+  if (!r.ok) {
+    await raiseNotification(db, ap.hospitalId, { kind: "ALERT", severity: "WARNING", category: "APPROVAL", title: `Approved ${ap.actionType} not committed: ${(r.codes ?? []).slice(0, 2).join(", ")}`, body: "Commit-time verification failed after approval (state changed since the request).", entityType: "approval_request", entityId: ap.id, dedupeKey: `manual-commit-reject:${ap.id}` });
+  }
+  return { ok: r.ok, status: r.status, codes: r.codes ?? [], data: r.data ?? null, verification: r.verification ?? null };
 }
 
 /* ------------------------------------------------------------------ commit */
@@ -445,10 +466,11 @@ export async function resumeExecution(ctx, id) {
   return { result: res, execution: await load(id) };
 }
 
-let lastSweep = 0;
+// Throttle per hospital: one hospital's sweep must not suppress another's.
+const lastSweep = new Map();
 export async function recoverStale(ctx, { force = false } = {}) {
-  if (!force && Date.now() - lastSweep < 30_000) return [];
-  lastSweep = Date.now();
+  if (!force && Date.now() - (lastSweep.get(ctx.hospitalId) ?? 0) < 30_000) return [];
+  lastSweep.set(ctx.hospitalId, Date.now());
   const cutoff = new Date(Date.now() - 15_000);
   const rows = await db
     .select()

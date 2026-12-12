@@ -12,7 +12,8 @@ const schema = z.object({ externalRef: z.string().min(3, "At least 3 characters"
 function NewTransfer({ wards, onClose }) {
   const idem = useMemo(() => crypto.randomUUID(), []);
   const act = useAction({ invalidate: ["/transfers"], success: "Transfer request created" });
-  const { register, handleSubmit, formState: { errors } } = useForm({ resolver: zodResolver(schema), defaultValues: { externalRef: `TRF-${Date.now().toString(36).toUpperCase()}`, priority: "ROUTINE" } });
+  const [defaultValues] = useState(() => ({ externalRef: `TRF-${Date.now().toString(36).toUpperCase()}`, priority: "ROUTINE" }));
+  const { register, handleSubmit, formState: { errors } } = useForm({ resolver: zodResolver(schema), defaultValues });
   return (
     <Modal title="New transfer request" onClose={onClose}>
       <form className="space-y-3" noValidate onSubmit={handleSubmit((v) => act.mutate({ path: "/transfers", body: v, idempotencyKey: idem }, { onSuccess: onClose }))}>

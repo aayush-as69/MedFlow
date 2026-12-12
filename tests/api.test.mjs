@@ -40,11 +40,67 @@ describe("authentication & session", () => {
     const res = await fetch(`${BASE}/api/auth/logout`, { method: "POST" });
     assert.equal(res.status, 403);
   });
+  it("sends a content security policy and HSTS in production builds", async () => {
+    const res = await fetch(`${BASE}/login`);
+    const csp = res.headers.get("content-security-policy") ?? "";
+    assert.match(csp, /default-src 'self'/);
+    assert.match(csp, /frame-ancestors 'none'/);
+    assert.match(res.headers.get("strict-transport-security") ?? "", /max-age=\d+/);
+  });
   it("sets an httpOnly SameSite=Strict session cookie", async () => {
     const res = await fetch(`${BASE}/api/auth/login`, { method: "POST", headers: { "content-type": "application/json", "x-medflow-csrf": "1" }, body: JSON.stringify({ email: USERS.auditor, password: "medflow-demo" }) });
     const c = res.headers.get("set-cookie");
     assert.match(c, /HttpOnly/i);
     assert.match(c, /SameSite=strict/i);
+  });
+});
+
+const rawLogin = (email, password, headers = {}) =>
+  fetch(`${BASE}/api/auth/login`, { method: "POST", headers: { "content-type": "application/json", "x-medflow-csrf": "1", ...headers }, body: JSON.stringify({ email, password }) });
+
+describe("login hardening", () => {
+  it("parallel wrong passwords cannot slip past the lockout", async () => {
+    const email = `lock-${uid()}@demo.medflow.test`.toLowerCase();
+    const password = "Correct-horse-1";
+    const made = await admin.post("/admin/users", { email, displayName: "Lockout test", role: "auditor", password });
+    assert.equal(made.status, 200, JSON.stringify(made.body));
+    const wrong = await Promise.all(Array.from({ length: 6 }, () => rawLogin(email, "not-the-password")));
+    assert.ok(wrong.every((r) => r.status === 401));
+    const right = await rawLogin(email, password);
+    assert.equal(right.status, 401, "the account is locked after five failures even when they arrive together");
+  });
+  it("a spoofed X-Forwarded-For does not reset the per-account limit", async () => {
+    const email = `rl-${uid()}@demo.medflow.test`.toLowerCase();
+    const codes = [];
+    for (let i = 0; i < 10; i++) codes.push((await rawLogin(email, "x", { "x-forwarded-for": `203.0.113.${i}` })).status);
+    assert.ok(codes.includes(429), `expected a 429 among ${codes.join(",")}`);
+  });
+});
+
+describe("settings limits", () => {
+  it("rejects values that would switch safety rules off", async () => {
+    for (const [key, value] of [
+      ["retention.audit_days", 0],
+      ["retention.audit_days", 30],
+      ["security.session_hours", 0],
+      ["workflow.min_confidence", 2],
+      ["workflow.max_attempts", 0],
+      ["transfer.required_approvals", []],
+      ["transfer.required_approvals", ["ANYONE"]],
+      ["agent.llm_provider", "other"],
+    ]) {
+      const r = await admin.put("/admin/settings", { key, value });
+      assert.equal(r.status, 400, `${key}=${JSON.stringify(value)} should be rejected`);
+    }
+    const ok = await admin.put("/admin/settings", { key: "retention.audit_days", value: 400 });
+    assert.equal(ok.status, 200);
+    await admin.put("/admin/settings", { key: "retention.audit_days", value: 2555 });
+  });
+  it("retention never removes audit history younger than a year", async () => {
+    const r = await admin.post("/admin/retention/run");
+    assert.equal(r.status, 200);
+    assert.equal(r.body.auditEventsDeleted, 0);
+    assert.ok((await auditor.get("/audit")).body.events.length > 0);
   });
 });
 
@@ -151,14 +207,25 @@ describe("bed reservations: concurrency and verification", () => {
     assert.ok(made.length <= 2);
     for (const id of made) await beds.post(`/reservations/${id}/release`);
   });
-  it("assignment requires an authorized approver (beds:assign)", async () => {
+  it("assignment requires an authorized approver other than the requester (beds:assign)", async () => {
     const bed = await firstFreeBed("STANDARD", "SURG-1");
     const res = await beds.post(`/beds/${bed.id}/reserve`, { requestRef: `ASG-${uid()}`, requirement: { bedType: "STANDARD" } });
     assert.equal(res.status, 200);
     const denied = await nursing.post(`/reservations/${res.body.data.id}/assign`);
     assert.equal(denied.status, 403);
-    const ok = await beds.post(`/reservations/${res.body.data.id}/assign`);
+    // bed.require_assignment_approval is on by default: the coordinator's own permission is not an approval.
+    const queued = await beds.post(`/reservations/${res.body.data.id}/assign`);
+    assert.equal(queued.status, 202, JSON.stringify(queued.body));
+    assert.equal(queued.body.status, "AWAITING_APPROVAL");
+    const again202 = await beds.post(`/reservations/${res.body.data.id}/assign`);
+    assert.equal(again202.body.approvalRequest.id, queued.body.approvalRequest.id, "a repeated request reuses the pending approval");
+    const self = await beds.post(`/approvals/${queued.body.approvalRequest.id}/decide`, { decision: "APPROVED" });
+    assert.equal(self.status, 403);
+    assert.equal(self.body.error.code, "FOUR_EYES_REQUIRED");
+    const ok = await admin.post(`/approvals/${queued.body.approvalRequest.id}/decide`, { decision: "APPROVED" });
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.commit.ok, true, JSON.stringify(ok.body));
+    assert.ok(ok.body.commit.verification.reasons.some((r) => r.code === "APPROVAL_PRESENT"));
     const again = await beds.post(`/beds/${bed.id}/reserve`, { requestRef: `ASG2-${uid()}` });
     assert.equal(again.status, 409);
     await beds.patch(`/beds/${bed.id}/status`, { status: "CLEANING" });
@@ -187,13 +254,19 @@ describe("staff, equipment, discharge verification rules (manual path)", () => {
     assert.ok([409, 422].includes(r.status));
     assert.ok(r.body.error.details.verification.reasons.some((x) => x.code === "QUALIFICATION_MISSING"));
   });
-  it("staff: supervisor approval path commits a qualified, conflict-free assignment", async () => {
+  it("staff: supervisor approval comes from a second user, then the assignment commits", async () => {
     const { body } = await nursing.get("/staff");
     const icuOpen = body.shifts.find((s) => s.wardCode === "ICU-1" && s.status === "OPEN" && s.requiresSupervisorApproval);
     const stf13 = body.staff.find((s) => s.employeeCode === "STF-013");
     const r = await nursing.post(`/shifts/${icuOpen.id}/assign`, { staffId: stf13.id });
-    assert.equal(r.status, 200, JSON.stringify(r.body));
-    assert.equal(r.body.data.status, "ASSIGNED");
+    assert.equal(r.status, 202, JSON.stringify(r.body));
+    assert.equal(r.body.approvalRequest.requiredPermission, "staff:approve");
+    const own = (await nursing.get("/approvals?status=PENDING")).body.approvals.find((a) => a.id === r.body.approvalRequest.id);
+    assert.equal(own.canDecide, false, "the requester cannot decide their own request");
+    const ok = await admin.post(`/approvals/${r.body.approvalRequest.id}/decide`, { decision: "APPROVED" });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.commit.ok, true, JSON.stringify(ok.body));
+    assert.equal(ok.body.commit.data.status, "ASSIGNED");
   });
   it("equipment: maintenance-restricted unit cannot be reserved (scenario B manual equivalent)", async () => {
     const { body } = await equipment.get("/equipment");
@@ -205,7 +278,7 @@ describe("staff, equipment, discharge verification rules (manual path)", () => {
   it("equipment: overlapping reservation conflicts; checkout creates a custody record; return reconciles", async () => {
     const { body } = await equipment.get("/equipment");
     const pump = body.equipment.find((e) => e.assetTag === "INF-001");
-    const s = new Date(Date.now() + 3600e3).toISOString(), e = new Date(Date.now() + 7200e3).toISOString();
+    const s = new Date(Date.now() + 10 * 60e3).toISOString(), e = new Date(Date.now() + 7200e3).toISOString();
     const a = await equipment.post(`/equipment/${pump.id}/reserve`, { startsAt: s, endsAt: e, requestRef: `EQ-${uid()}` });
     assert.equal(a.status, 200);
     const b = await equipment.post(`/equipment/${pump.id}/reserve`, { startsAt: s, endsAt: e, requestRef: `EQ-${uid()}` });
@@ -399,5 +472,80 @@ describe("dashboard & analytics come from the database", () => {
   });
   it("analytics endpoint responds for authorized roles only", async () => {
     assert.equal((await auditor.get("/analytics")).status, 200);
+  });
+});
+
+describe("state rules from the code review", () => {
+  const dbPool = () => new pg.Pool({ connectionString: process.env.DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:5432/app_db" });
+  const unitWith = async (status) => (await equipment.get("/equipment")).body.equipment.find((e) => e.status === status && !e.reservations.some((r) => ["ACTIVE", "CHECKED_OUT"].includes(r.status)));
+
+  it("an expired bed hold no longer blocks the bed", async () => {
+    const bed = await firstFreeBed("STANDARD", "MED-A");
+    const r = await beds.post(`/beds/${bed.id}/reserve`, { requestRef: `EXP-${uid()}`, requirement: { bedType: "STANDARD" } });
+    assert.equal(r.status, 200);
+    const pool = dbPool();
+    await pool.query("update bed_reservations set expires_at = now() - interval '1 minute' where id = $1", [r.body.data.id]);
+    await pool.end();
+    const listed = (await beds.get("/beds")).body.wards.flatMap((w) => w.beds).find((b) => b.id === bed.id);
+    assert.equal(listed.reservation ?? null, null, "expired hold is not shown");
+    const again = await beds.post(`/beds/${bed.id}/reserve`, { requestRef: `EXP2-${uid()}`, requirement: { bedType: "STANDARD" } });
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    await beds.post(`/reservations/${again.body.data.id}/release`);
+  });
+
+  it("maintenance only starts on available units and only ends on units in maintenance", async () => {
+    const free = await unitWith("AVAILABLE");
+    const end = await admin.post(`/equipment/${free.id}/maintenance`, { start: false });
+    assert.equal(end.status, 409, "ending maintenance on an available unit is refused");
+    const busy = await unitWith("MAINTENANCE");
+    if (busy) assert.equal((await admin.post(`/equipment/${busy.id}/maintenance`, { start: true, reason: "again" })).status, 409);
+  });
+
+  it("equipment cannot be reserved for a ward in another hospital", async () => {
+    const free = await unitWith("AVAILABLE");
+    const r = await equipment.post(`/equipment/${free.id}/reserve`, { startsAt: new Date(Date.now() + 3600e3).toISOString(), endsAt: new Date(Date.now() + 7200e3).toISOString(), wardId: "00000000-0000-4000-8000-000000000000", requestRef: `EQW-${uid()}` });
+    assert.equal(r.status, 404);
+  });
+
+  it("checkout outside the reserved window is refused", async () => {
+    const free = await unitWith("AVAILABLE");
+    const r = await equipment.post(`/equipment/${free.id}/reserve`, { startsAt: new Date(Date.now() + 5 * 3600e3).toISOString(), endsAt: new Date(Date.now() + 6 * 3600e3).toISOString(), requestRef: `EQT-${uid()}` });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const c = await equipment.post(`/equipment-reservations/${r.body.data.id}/checkout`);
+    assert.equal(c.status, 422);
+    assert.ok(c.body.error.details.codes.includes("OUTSIDE_RESERVATION_WINDOW"));
+    await equipment.post(`/equipment-reservations/${r.body.data.id}/cancel`);
+  });
+
+  it("transport can only be booked for an authorized discharge", async () => {
+    const { body } = await discharge.get("/discharge");
+    const pending = body.discharges.find((d) => d.status === "PENDING_CLINICIAN");
+    const r = await discharge.post(`/discharge/${pending.id}/transport`, { mode: "TAXI_VOUCHER" });
+    assert.equal(r.status, 409);
+  });
+
+  it("the database refuses overlapping shifts and equipment bookings even without the app check", async () => {
+    const pool = dbPool();
+    const { rows: [sh] } = await pool.query("select hospital_id, ward_id, staff_id from staff_shifts where status = 'ASSIGNED' and staff_id is not null limit 1");
+    const at = "now() + interval '400 days'";
+    await pool.query(`insert into staff_shifts(hospital_id,ward_id,staff_id,status,starts_at,ends_at) values($1,$2,$3,'ASSIGNED',${at},${at} + interval '8 hours')`, [sh.hospital_id, sh.ward_id, sh.staff_id]);
+    await assert.rejects(
+      pool.query(`insert into staff_shifts(hospital_id,ward_id,staff_id,status,starts_at,ends_at) values($1,$2,$3,'ASSIGNED',${at} + interval '4 hours',${at} + interval '12 hours')`, [sh.hospital_id, sh.ward_id, sh.staff_id]),
+      /staff_shifts_no_overlap_excl/,
+    );
+    const { rows: [eq] } = await pool.query("select id, hospital_id from equipment limit 1");
+    await pool.query(`insert into equipment_reservations(hospital_id,equipment_id,request_ref,starts_at,ends_at) values($1,$2,'OVL-A',${at},${at} + interval '2 hours')`, [eq.hospital_id, eq.id]);
+    await assert.rejects(
+      pool.query(`insert into equipment_reservations(hospital_id,equipment_id,request_ref,starts_at,ends_at) values($1,$2,'OVL-B',${at} + interval '1 hour',${at} + interval '3 hours')`, [eq.hospital_id, eq.id]),
+      /equipment_reservations_no_overlap_excl/,
+    );
+    await pool.query(`delete from staff_shifts where starts_at > now() + interval '399 days'`);
+    await pool.query(`delete from equipment_reservations where request_ref like 'OVL-%'`);
+    await pool.end();
+  });
+
+  it("listing executions does not run workflows for a read-only role", async () => {
+    assert.equal((await auditor.get("/agents/executions")).status, 200);
+    assert.equal((await auditor.post("/agents/recover")).status, 403);
   });
 });

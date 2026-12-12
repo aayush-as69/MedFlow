@@ -12,19 +12,36 @@ jobs:
           --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 10
     env:
       DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/app_db
+      # The integration tests and evaluation sign in as the synthetic demo users.
+      MEDFLOW_DEMO_MODE: "true"
+      MEDFLOW_AUTO_SEED: "true"
+      BASE_URL: http://127.0.0.1:3111
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm }
       - run: npm ci
-      - run: npx drizzle-kit push --force
-      - run: npx next typegen
-      - run: npx tsc --noEmit
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      # Apply the versioned migrations exactly as a deployment would (no push --force).
+      - run: npm run db:migrate
+      - name: Migrations match the schema
+        run: npx drizzle-kit generate | tee /tmp/generate.log && grep -q "No schema changes" /tmp/generate.log
       - run: npm run build
-      - name: Start server and run integration tests + agent evaluation
+      - name: Start server
         run: |
-          npx next start -p 3111 &
+          npx next start -p 3111 > /tmp/server.log 2>&1 &
           npx wait-on -t 60000 http://127.0.0.1:3111/api/health
-          BASE_URL=http://127.0.0.1:3111 node --test tests/api.test.mjs
-          sleep 61
-          BASE_URL=http://127.0.0.1:3111 node tests/eval.mjs
+      - run: npm run test:api
+      - name: Agent evaluation
+        run: |
+          sleep 61   # let the login rate-limit window from the API tests pass
+          npm run test:eval
+      - name: Browser smoke test
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+      - name: Server log on failure
+        if: failure()
+        run: tail -200 /tmp/server.log

@@ -1,8 +1,10 @@
 // Transactional write-side services. Every mutation: lock rows -> independent verification -> write -> audit,
 // all inside one database transaction. Rejected attempts persist their verification result and audit event.
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { NextResponse } from "next/server";
 import { db } from "../db";
 import {
+  approvalRequests,
   bedAssignments,
   bedReservations,
   beds,
@@ -16,15 +18,38 @@ import {
   transferApprovals,
   transferRequests,
   transportRequests,
+  wards,
 } from "../db/schema";
 import { ApiError, audit, notFound, raiseNotification } from "./core";
-import { recordVerification, verifyAction, verifyCustodyRecorded, verifyEquipment } from "./verification";
+import { APPROVAL_PERMISSION, recordVerification, verifyAction, verifyCustodyRecorded, verifyEquipment } from "./verification";
 
 const pgCode = (e) => e?.code ?? e?.cause?.code;
 const CONFLICT_CODES = /ALREADY|CONFLICT|OVERLAP|IN_USE|OCCUPIED|DUPLICATE/;
+// Verification codes that only say "a second person has to approve this". When a manual action is held back for
+// these reasons alone, MedFlow opens an approval request instead of rejecting the action.
+const APPROVAL_ONLY_CODES = new Set(["APPROVAL_MISSING", "SUPERVISOR_APPROVAL_REQUIRED"]);
+
+// Opens (or reuses) a pending approval request for a manual action. The requester can never decide it.
+async function requestManualApproval(tx, ctx, action, vr, codes) {
+  const requiredPermission = codes.includes("SUPERVISOR_APPROVAL_REQUIRED") ? "staff:approve" : APPROVAL_PERMISSION[action.type];
+  const [existing] = await tx
+    .select()
+    .from(approvalRequests)
+    .where(and(
+      eq(approvalRequests.hospitalId, ctx.hospitalId), isNull(approvalRequests.executionId), eq(approvalRequests.status, "PENDING"),
+      eq(approvalRequests.actionType, action.type), sql`${approvalRequests.proposedAction} @> ${JSON.stringify({ params: action.params })}::jsonb`,
+    ));
+  if (existing) return existing;
+  const [row] = await tx
+    .insert(approvalRequests)
+    .values({ hospitalId: ctx.hospitalId, executionId: null, verificationId: vr.id, actionType: action.type, proposedAction: action, requiredPermission, requestedBy: ctx.userId ?? null })
+    .returning();
+  await audit(tx, ctx, { action: "approval.requested", entityType: "approval_request", entityId: row.id, details: { actionType: action.type, requiredPermission, verificationId: vr.id } });
+  return row;
+}
 
 async function execute(ctx, action, o) {
-  const { approval, approvalRequired = true, allowNeedsReview = false, requireConstraints = false, idempotencyKey, replay, write, entityType, auditAction } = o;
+  const { approval, approvalRequired = true, allowNeedsReview = false, requireConstraints = false, idempotencyKey, replay, write, entityType, auditAction, manual = false } = o;
   try {
     return await db.transaction(async (tx) => {
       if (replay) {
@@ -37,6 +62,10 @@ async function execute(ctx, action, o) {
       const committable = status === "VERIFIED" || (allowNeedsReview && status === "NEEDS_REVIEW");
       if (!committable) {
         const codes = verified.report.reasons.filter((r) => r.kind !== "PASS" && r.kind !== "INFO").map((r) => r.code);
+        if (manual && status === "NEEDS_REVIEW" && codes.length && codes.every((c) => APPROVAL_ONLY_CODES.has(c))) {
+          const approvalRequest = await requestManualApproval(tx, ctx, action, vr, codes);
+          return { ok: false, awaitingApproval: true, status, verification: vr, codes, approvalRequest };
+        }
         const conflict = codes.some((c) => CONFLICT_CODES.test(c));
         await audit(tx, ctx, { action: `${auditAction}.blocked`, entityType, entityId: verified.subjectId, outcome: conflict ? "CONFLICT" : "REJECTED", details: { verificationId: vr.id, status, codes, source: ctx.source ?? "MANUAL" } });
         if (verified.category === "DISCHARGE" && codes.includes("NO_CLINICAL_AUTHORIZATION")) {
@@ -49,14 +78,17 @@ async function execute(ctx, action, o) {
         }
         return { ok: false, status, conflict, verification: vr, codes };
       }
-      const data = await write(tx, verified.report.meta ?? {});
+      const data = await write(tx, { ...(verified.report.meta ?? {}), approverUserId: verified.report.approverUserId ?? null });
       await audit(tx, ctx, { action: auditAction, entityType, entityId: verified.subjectId ?? data?.id, details: { resultId: data?.id, verificationId: vr.id, status, source: ctx.source ?? "MANUAL" } });
       return { ok: true, status, verification: vr, data };
     });
   } catch (e) {
-    if (pgCode(e) === "23505") {
-      await audit(null, ctx, { action: `${auditAction}.blocked`, entityType, entityId: action.params?.bedId ?? action.params?.equipmentId ?? action.params?.shiftId ?? null, outcome: "CONFLICT", details: { reason: "unique_constraint", constraint: e?.cause?.constraint ?? e?.constraint } });
-      return { ok: false, status: "REJECTED", conflict: true, verification: null, codes: ["UNIQUE_CONSTRAINT_CONFLICT"] };
+    // 23505: unique index (one active hold per bed, idempotency keys). 23P01: exclusion constraint (overlapping
+    // shift or equipment booking). Either means another request won the race.
+    if (pgCode(e) === "23505" || pgCode(e) === "23P01") {
+      const reason = pgCode(e) === "23P01" ? "overlap_constraint" : "unique_constraint";
+      await audit(null, ctx, { action: `${auditAction}.blocked`, entityType, entityId: action.params?.bedId ?? action.params?.equipmentId ?? action.params?.shiftId ?? null, outcome: "CONFLICT", details: { reason, constraint: e?.cause?.constraint ?? e?.constraint } });
+      return { ok: false, status: "REJECTED", conflict: true, verification: null, codes: [pgCode(e) === "23P01" ? "OVERLAP_CONSTRAINT_CONFLICT" : "UNIQUE_CONSTRAINT_CONFLICT"] };
     }
     throw e;
   }
@@ -64,6 +96,13 @@ async function execute(ctx, action, o) {
 
 // Convert a command result into an HTTP-friendly payload or throw.
 export function unwrap(result, successLabel = "committed") {
+  if (result.awaitingApproval) {
+    const a = result.approvalRequest;
+    return NextResponse.json(
+      { status: "AWAITING_APPROVAL", verification: result.verification, approvalRequest: { id: a.id, requiredPermission: a.requiredPermission, status: a.status }, message: `Sent for approval: a second user holding ${a.requiredPermission} must approve this action` },
+      { status: 202, headers: { "cache-control": "no-store" } },
+    );
+  }
   if (result.ok) return { status: result.status, replayed: !!result.replayed, verification: result.verification, data: result.data, message: successLabel };
   const notFoundCode = (result.codes ?? []).some((c) => /NOT_FOUND$/.test(c));
   const http = notFoundCode ? 404 : result.conflict ? 409 : 422;
@@ -93,18 +132,20 @@ export async function reserveBed(ctx, i) {
 export async function assignBed(ctx, i) {
   const [res] = await db.select().from(bedReservations).where(and(eq(bedReservations.id, i.reservationId), eq(bedReservations.hospitalId, ctx.hospitalId)));
   if (!res) throw notFound("Reservation");
-  const approval = i.approval ?? { approvedByUserId: ctx.userId };
+  // Manual assignments carry no approval: the actor's own permission is checked by the API, and when the
+  // hospital requires assignment approval a different user has to approve it (see requestManualApproval).
+  const manual = i.approval === undefined;
   return execute(
     ctx,
     { type: "ASSIGN_BED", params: { bedId: res.bedId, reservationId: res.id, requirement: res.requiredBedType ? { bedType: res.requiredBedType } : undefined } },
     {
-      approval, approvalRequired: true, entityType: "bed", auditAction: "bed.assign",
-      write: async (tx) => {
+      approval: i.approval, approvalRequired: i.approvalRequired ?? !manual, manual, entityType: "bed", auditAction: "bed.assign",
+      write: async (tx, meta) => {
         await tx.update(bedReservations).set({ status: "CONVERTED", updatedAt: new Date() }).where(eq(bedReservations.id, res.id));
         await tx.update(beds).set({ status: "OCCUPIED", version: sql`${beds.version} + 1`, updatedAt: new Date() }).where(eq(beds.id, res.bedId));
         const [a] = await tx
           .insert(bedAssignments)
-          .values({ hospitalId: ctx.hospitalId, bedId: res.bedId, reservationId: res.id, assignmentRef: res.requestRef, assignedBy: ctx.userId ?? null, approvedBy: approval.approvedByUserId ?? null, approvalRequestId: approval.approvalRequestId ?? null })
+          .values({ hospitalId: ctx.hospitalId, bedId: res.bedId, reservationId: res.id, assignmentRef: res.requestRef, assignedBy: ctx.userId ?? null, approvedBy: meta.approverUserId, approvalRequestId: i.approval?.approvalRequestId ?? null })
           .returning();
         return a;
       },
@@ -145,12 +186,12 @@ export async function setBedStatus(ctx, bedId, status) {
 
 /* -------------------------------------------------------------------- staff */
 export async function assignStaff(ctx, i) {
-  const approval = i.approval ?? { approvedByUserId: ctx.userId };
+  const manual = i.approval === undefined;
   return execute(
     ctx,
     { type: "ASSIGN_STAFF", params: { shiftId: i.shiftId, staffId: i.staffId } },
     {
-      approval, approvalRequired: true, allowNeedsReview: i.allowNeedsReview, entityType: "staff_shift", auditAction: "staff.assign",
+      approval: i.approval, approvalRequired: i.approvalRequired ?? !manual, manual, allowNeedsReview: i.allowNeedsReview, entityType: "staff_shift", auditAction: "staff.assign",
       replay: async (tx) => {
         const [s] = await tx.select().from(staffShifts).where(and(eq(staffShifts.id, i.shiftId), eq(staffShifts.hospitalId, ctx.hospitalId)));
         return s && s.status === "ASSIGNED" && s.staffId === i.staffId && i.idempotent ? s : null;
@@ -158,7 +199,7 @@ export async function assignStaff(ctx, i) {
       write: async (tx, meta) => {
         const [s] = await tx
           .update(staffShifts)
-          .set({ staffId: i.staffId, status: "ASSIGNED", approvedBy: meta.shift.requiresSupervisorApproval ? (approval.approvedByUserId ?? null) : null, version: sql`${staffShifts.version} + 1`, updatedAt: new Date() })
+          .set({ staffId: i.staffId, status: "ASSIGNED", approvedBy: meta.shift.requiresSupervisorApproval ? meta.approverUserId : null, version: sql`${staffShifts.version} + 1`, updatedAt: new Date() })
           .where(eq(staffShifts.id, i.shiftId))
           .returning();
         return s;
@@ -180,6 +221,16 @@ export async function unassignShift(ctx, shiftId) {
 
 /* ---------------------------------------------------------------- equipment */
 export async function reserveEquipment(ctx, i) {
+  // The ward and discharge are stored on the reservation and later drive custody moves, so they have to belong
+  // to the caller's hospital.
+  if (i.wardId) {
+    const [w] = await db.select({ id: wards.id }).from(wards).where(and(eq(wards.id, i.wardId), eq(wards.hospitalId, ctx.hospitalId)));
+    if (!w) throw notFound("Ward");
+  }
+  if (i.dischargeId) {
+    const [d] = await db.select({ id: dischargeAuthorizations.id }).from(dischargeAuthorizations).where(and(eq(dischargeAuthorizations.id, i.dischargeId), eq(dischargeAuthorizations.hospitalId, ctx.hospitalId)));
+    if (!d) throw notFound("Discharge record");
+  }
   return execute(
     ctx,
     { type: "RESERVE_EQUIPMENT", params: { equipmentId: i.equipmentId, startsAt: i.startsAt, endsAt: i.endsAt } },
@@ -252,9 +303,12 @@ export async function setMaintenance(ctx, equipmentId, { start, reason, expected
     const now = new Date();
     if (start) {
       if (item.status === "IN_USE") throw new ApiError(409, "EQUIPMENT_IN_USE", "Return equipment before starting maintenance");
+      if (item.status !== "AVAILABLE") throw new ApiError(409, "INVALID_STATE", `Maintenance can only start on AVAILABLE equipment (status is ${item.status})`);
       await tx.insert(equipmentMaintenance).values({ hospitalId: ctx.hospitalId, equipmentId, status: "IN_PROGRESS", reason, expectedEndAt: expectedEndAt ? new Date(expectedEndAt) : null });
       await tx.update(equipment).set({ status: "MAINTENANCE", version: sql`${equipment.version} + 1`, updatedAt: now }).where(eq(equipment.id, equipmentId));
     } else {
+      // Ending maintenance must not turn a retired or checked-out unit back into an available one.
+      if (item.status !== "MAINTENANCE") throw new ApiError(409, "INVALID_STATE", `Equipment is not in maintenance (status is ${item.status})`);
       await tx.update(equipmentMaintenance).set({ status: "COMPLETED", completedAt: now, updatedAt: now }).where(and(eq(equipmentMaintenance.equipmentId, equipmentId), inArray(equipmentMaintenance.status, ["SCHEDULED", "IN_PROGRESS"])));
       await tx.update(equipment).set({ status: "AVAILABLE", version: sql`${equipment.version} + 1`, updatedAt: now }).where(eq(equipment.id, equipmentId));
     }
@@ -294,12 +348,14 @@ export async function recordTransferApproval(ctx, transferId, approvalType) {
 }
 
 export async function advanceTransfer(ctx, i) {
-  const approval = i.approval ?? { approvedByUserId: ctx.userId };
+  // Manual advances are authorised by the caller's transfers:manage permission (checked by the API) and by the
+  // separately recorded administrative approvals; no approval is invented on the caller's behalf.
+  const manual = i.approval === undefined;
   return execute(
     ctx,
     { type: "ADVANCE_TRANSFER", params: { transferId: i.transferId, targetStatus: i.targetStatus } },
     {
-      approval, approvalRequired: true, entityType: "transfer", auditAction: "transfer.advance",
+      approval: i.approval, approvalRequired: i.approvalRequired ?? !manual, entityType: "transfer", auditAction: "transfer.advance",
       replay: async (tx) => {
         const [t] = await tx.select().from(transferRequests).where(eq(transferRequests.id, i.transferId));
         return i.idempotencyKey && t && t.status === i.targetStatus ? t : null;
@@ -307,13 +363,23 @@ export async function advanceTransfer(ctx, i) {
       write: async (tx) => {
         const now = new Date();
         const patch = { status: i.targetStatus, version: sql`${transferRequests.version} + 1`, updatedAt: now };
-        if (i.targetStatus === "ACCEPTED") Object.assign(patch, { receivingAckAt: now, receivingAckBy: ctx.userId ?? approval.approvedByUserId ?? null });
+        if (i.targetStatus === "ACCEPTED") Object.assign(patch, { receivingAckAt: now, receivingAckBy: ctx.userId ?? null });
         if (i.targetStatus === "COMPLETED") patch.completedAt = now;
         const [t] = await tx.update(transferRequests).set(patch).where(eq(transferRequests.id, i.transferId)).returning();
+        // The bed held for this transfer has done its job once the patient arrives; leaving it ACTIVE kept the
+        // bed blocked and counted against ward capacity.
+        if (i.targetStatus === "COMPLETED") await settleTransferReservations(tx, ctx.hospitalId, t.externalRef, "CONVERTED");
         return t;
       },
     },
   );
+}
+
+async function settleTransferReservations(tx, hospitalId, externalRef, status) {
+  return tx
+    .update(bedReservations)
+    .set({ status, updatedAt: new Date() })
+    .where(and(eq(bedReservations.hospitalId, hospitalId), eq(bedReservations.requestRef, externalRef), eq(bedReservations.status, "ACTIVE")));
 }
 
 export async function recordHandoff(ctx, transferId) {
@@ -333,6 +399,7 @@ export async function cancelTransfer(ctx, transferId) {
     if (!t) throw notFound("Transfer");
     if (["COMPLETED", "CANCELLED"].includes(t.status)) throw new ApiError(409, "INVALID_STATE", `Transfer is ${t.status}`);
     await tx.update(transferRequests).set({ status: "CANCELLED", updatedAt: new Date() }).where(eq(transferRequests.id, t.id));
+    await settleTransferReservations(tx, ctx.hospitalId, t.externalRef, "RELEASED");
     await audit(tx, ctx, { action: "transfer.cancel", entityType: "transfer", entityId: t.id });
     return { id: t.id, status: "CANCELLED" };
   });
@@ -360,6 +427,9 @@ export async function confirmTransport(ctx, dischargeId, { mode, scheduledAt }) 
   return db.transaction(async (tx) => {
     const [d] = await tx.select().from(dischargeAuthorizations).where(and(eq(dischargeAuthorizations.id, dischargeId), eq(dischargeAuthorizations.hospitalId, ctx.hospitalId))).for("update");
     if (!d) throw notFound("Discharge record");
+    if (d.status !== "AUTHORIZED") throw new ApiError(409, "INVALID_STATE", `Transport can only be confirmed for an AUTHORIZED discharge (status is ${d.status})`);
+    const [open] = await tx.select({ id: transportRequests.id }).from(transportRequests).where(and(eq(transportRequests.dischargeId, dischargeId), inArray(transportRequests.status, ["REQUESTED", "CONFIRMED"])));
+    if (open) throw new ApiError(409, "TRANSPORT_ALREADY_CONFIRMED", "Transport is already booked for this discharge");
     const [tr] = await tx.insert(transportRequests).values({ hospitalId: ctx.hospitalId, dischargeId, mode, status: "CONFIRMED", scheduledAt: scheduledAt ? new Date(scheduledAt) : null, confirmedBy: ctx.userId }).returning();
     await tx.update(dischargeTasks).set({ status: "DONE", completedBy: ctx.userId, completedAt: new Date(), updatedAt: new Date() }).where(and(eq(dischargeTasks.dischargeId, dischargeId), eq(dischargeTasks.taskType, "TRANSPORT_BOOKING")));
     await audit(tx, ctx, { action: "discharge.transport.confirm", entityType: "discharge", entityId: dischargeId, details: { mode } });
@@ -368,17 +438,17 @@ export async function confirmTransport(ctx, dischargeId, { mode, scheduledAt }) 
 }
 
 export async function completeDischargeLogistics(ctx, i) {
-  const approval = i.approval ?? { approvedByUserId: ctx.userId };
+  const manual = i.approval === undefined;
   return execute(
     ctx,
     { type: "COMPLETE_DISCHARGE_LOGISTICS", params: { dischargeId: i.dischargeId } },
     {
-      approval, approvalRequired: true, entityType: "discharge", auditAction: "discharge.complete",
+      approval: i.approval, approvalRequired: i.approvalRequired ?? !manual, entityType: "discharge", auditAction: "discharge.complete",
       write: async (tx, meta) => {
         const now = new Date();
         const [d] = await tx
           .update(dischargeAuthorizations)
-          .set({ status: "LOGISTICS_COMPLETE", logisticsCompletedAt: now, completedBy: approval.approvedByUserId ?? ctx.userId ?? null, version: sql`${dischargeAuthorizations.version} + 1`, updatedAt: now })
+          .set({ status: "LOGISTICS_COMPLETE", logisticsCompletedAt: now, completedBy: meta.approverUserId ?? ctx.userId ?? null, version: sql`${dischargeAuthorizations.version} + 1`, updatedAt: now })
           .where(eq(dischargeAuthorizations.id, i.dischargeId))
           .returning();
         if (meta.discharge.bedId) {

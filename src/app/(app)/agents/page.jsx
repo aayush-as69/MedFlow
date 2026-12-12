@@ -1,6 +1,7 @@
 "use client";
 import { zodResolver } from "@hookform/resolvers/zod";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
@@ -30,7 +31,9 @@ function StartDialog({ onClose }) {
   const tr = useApi("/transfers", { enabled: can("transfers:read") });
   const dc = useApi("/discharge", { enabled: can("discharge:read") });
   const act = useAction({ invalidate: ["/agents/executions"], success: (d) => `Workflow ${d.duplicate ? "already exists (idempotent)" : "started"}: ${d.execution.status.replaceAll("_", " ")}` });
-  const { register, handleSubmit, watch, formState: { errors } } = useForm({ resolver: zodResolver(schema), defaultValues: { kind: "BED_ASSIGNMENT", bedType: "STANDARD", requestRef: `REQ-${Date.now().toString(36).toUpperCase()}` } });
+  const [defaultValues] = useState(() => ({ kind: "BED_ASSIGNMENT", bedType: "STANDARD", requestRef: `REQ-${Date.now().toString(36).toUpperCase()}` }));
+  const router = useRouter();
+  const { register, handleSubmit, watch, formState: { errors } } = useForm({ resolver: zodResolver(schema), defaultValues });
   const kind = watch("kind");
   const local = (ms) => new Date(Date.now() + ms - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   const submit = (v) => {
@@ -40,7 +43,7 @@ function StartDialog({ onClose }) {
     if (v.kind === "STAFF_COVERAGE") params = { shiftId: v.shiftId };
     if (v.kind === "TRANSFER_COORDINATION") params = { transferId: v.transferId };
     if (v.kind === "DISCHARGE_COMPLETION") params = { dischargeId: v.dischargeId };
-    act.mutate({ path: "/agents/executions", idempotencyKey: idem, body: { kind: v.kind === "AUTO" ? undefined : v.kind, requestText: v.requestText ?? "", params } }, { onSuccess: (d) => { onClose(); window.location.href = `/agents/${d.execution.id}`; } });
+    act.mutate({ path: "/agents/executions", idempotencyKey: idem, body: { kind: v.kind === "AUTO" ? undefined : v.kind, requestText: v.requestText ?? "", params } }, { onSuccess: (d) => { onClose(); router.push(`/agents/${d.execution.id}`); } });
   };
   const wards = beds.data?.wards ?? [];
   return (
@@ -74,9 +77,15 @@ function StartDialog({ onClose }) {
   );
 }
 
+function approvalOutcome(d) {
+  if (d.execution) return `Approval recorded; workflow is ${d.execution.status.replaceAll("_", " ")}`;
+  if (!d.commit) return "Approval rejected; nothing was committed";
+  return d.commit.ok ? "Approved and committed" : `Approved, but not committed: ${d.commit.codes.join(", ") || d.commit.status}`;
+}
+
 function Approvals() {
   const q = useApi("/approvals?status=PENDING", { poll: 10000 });
-  const act = useAction({ invalidate: ["/approvals?status=PENDING", "/agents/executions"], success: (d) => `Approval recorded; workflow is ${d.execution.status.replaceAll("_", " ")}` });
+  const act = useAction({ invalidate: ["/approvals?status=PENDING", "/agents/executions"], success: approvalOutcome });
   return (
     <Card title="Human approval queue" pad={false}>
       <Data q={q} isEmpty={(d) => d.approvals.length === 0} empty={<Empty title="No approvals waiting" />}>
@@ -86,7 +95,7 @@ function Approvals() {
               <li key={a.id} className="tr px-4 py-3 text-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div><span className="mono font-semibold">{a.actionType}</span> {a.needsEnhancedReview && <Badge tone="amber">enhanced review</Badge>}
-                    <div className="muted text-xs">Requires <span className="mono">{a.requiredPermission}</span> · <Link className="underline" href={`/agents/${a.executionId}`}>inspect workflow {short(a.executionId)}</Link> · verification <StatusBadge status={a.verification?.status ?? "—"} /></div></div>
+                    <div className="muted text-xs">Requires <span className="mono">{a.requiredPermission}</span> · {a.executionId ? <Link className="underline" href={`/agents/${a.executionId}`}>inspect workflow {short(a.executionId)}</Link> : <span>manual action</span>} · verification <StatusBadge status={a.verification?.status ?? "—"} /></div></div>
                   <div className="flex gap-2">
                     <button className="btn btn-primary btn-sm" disabled={!a.canDecide || act.isPending} title={a.canDecide ? "" : "Your role cannot decide this approval"} onClick={() => act.mutate({ path: `/approvals/${a.id}/decide`, body: { decision: "APPROVED" } })}>Approve</button>
                     <button className="btn btn-sm" disabled={!a.canDecide || act.isPending} onClick={() => act.mutate({ path: `/approvals/${a.id}/decide`, body: { decision: "REJECTED" } })}>Reject</button>

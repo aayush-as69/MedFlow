@@ -22,7 +22,7 @@ import {
   verificationResults,
   wards,
 } from "../db/schema";
-import { getSettings, userHasPermission } from "./core";
+import { expireBedReservations, getSettings, liveBedReservation, userHasPermission } from "./core";
 
 export const VERIFIER_ID = "medflow-verification-engine/1.0";
 
@@ -86,9 +86,7 @@ async function resolveApprover(executor, hospitalId, approval) {
     }
     return { kind: "approved", userId: a.decidedBy, evidence: [ev("approval_requests", a.id, "status", "APPROVED"), ev("users", a.decidedBy, "decided_by", null)], approvalRequest: a };
   }
-  if (approval.approvedByUserId) {
-    return { kind: "approved", userId: approval.approvedByUserId, evidence: [ev("users", approval.approvedByUserId, "approved_by", null)] };
-  }
+  // Approvals are only accepted from a decided approval request. A bare user id is never trusted as an approval.
   return { kind: "none" };
 }
 
@@ -100,6 +98,7 @@ async function checkApproval(rep, executor, hospitalId, approval, permission, { 
   if (who.kind === "invalid") return rep.review("APPROVAL_INVALID", who.message, who.evidence);
   const ok = await userHasPermission(executor, who.userId, permission);
   if (!ok) return rep.fail("APPROVER_NOT_AUTHORIZED", `Approving user lacks permission ${permission}`, who.evidence);
+  rep.approverUserId = who.userId;
   return rep.pass("APPROVAL_PRESENT", `${label} recorded by user holding ${permission}`, who.evidence);
 }
 
@@ -118,6 +117,7 @@ export async function verifyBed(executor, p) {
   let bedQ = executor.select().from(beds).where(and(eq(beds.id, bedId), eq(beds.hospitalId, hospitalId)));
   if (lock) bedQ = bedQ.for("update");
   const [bed] = await bedQ;
+  if (lock) await expireBedReservations(executor, hospitalId, { wardId: ward.id });
   rep.pass("BED_EXISTS", `Bed ${bed.label} exists`, [ev("beds", bed.id, "id", bed.id)]);
 
   if (!bed.isActive || bed.deletedAt) rep.fail("BED_INACTIVE", "Bed is not active", [ev("beds", bed.id, "is_active", bed.isActive)]);
@@ -130,7 +130,7 @@ export async function verifyBed(executor, p) {
   const [activeAssign] = await executor.select().from(bedAssignments).where(and(eq(bedAssignments.bedId, bed.id), eq(bedAssignments.status, "ACTIVE")));
   if (activeAssign) rep.fail("BED_ALREADY_ASSIGNED", "Bed already has an active assignment", [ev("bed_assignments", activeAssign.id, "status", "ACTIVE")]);
 
-  const [activeRes] = await executor.select().from(bedReservations).where(and(eq(bedReservations.bedId, bed.id), eq(bedReservations.status, "ACTIVE")));
+  const [activeRes] = await executor.select().from(bedReservations).where(and(eq(bedReservations.bedId, bed.id), liveBedReservation()));
   if (action === "RESERVE") {
     if (activeRes) rep.fail("BED_ALREADY_RESERVED", "Bed already has an active reservation", [ev("bed_reservations", activeRes.id, "status", "ACTIVE")]);
     else rep.pass("NO_CONFLICTING_RESERVATION", "No active reservation on this bed");
@@ -161,7 +161,7 @@ export async function verifyBed(executor, p) {
     .select({ n: sql`count(*)::int` })
     .from(bedReservations)
     .innerJoin(beds, eq(beds.id, bedReservations.bedId))
-    .where(and(eq(beds.wardId, ward.id), eq(bedReservations.status, "ACTIVE")));
+    .where(and(eq(beds.wardId, ward.id), eq(beds.isActive, true), liveBedReservation()));
   const projected = occupied + reserved + (action === "RESERVE" ? 1 : 0);
   const capEv = [ev("wards", ward.id, "capacity_limit", ward.capacityLimit), ev("beds", null, `occupied_in_ward:${ward.code}`, occupied), ev("bed_reservations", null, `active_in_ward:${ward.code}`, reserved)];
   if (projected > ward.capacityLimit) rep.fail("WARD_CAPACITY_EXCEEDED", `Ward ${ward.code} would hold ${projected} of ${ward.capacityLimit} permitted`, capEv);
@@ -178,6 +178,7 @@ export async function verifyBed(executor, p) {
 }
 
 /* ------------------------------------------------------------------- staff */
+const CHECKOUT_LEAD_MS = 30 * 60_000;
 const overlapHours = (aS, aE, bS, bE) => Math.max(0, (Math.min(aE, bE) - Math.max(aS, bS)) / 3600_000);
 
 export async function verifyStaff(executor, p) {
@@ -247,7 +248,10 @@ export async function verifyStaff(executor, p) {
   if (shift.requiresSupervisorApproval) {
     const who = await resolveApprover(executor, hospitalId, approval);
     if (who.kind === "deferred") rep.info("SUPERVISOR_APPROVAL_DEFERRED", "Supervisor approval enforced at the approval gate");
-    else if (who.kind === "approved" && (await userHasPermission(executor, who.userId, "staff:approve"))) rep.pass("SUPERVISOR_APPROVED", "Supervisor approval recorded", who.evidence);
+    else if (who.kind === "approved" && (await userHasPermission(executor, who.userId, "staff:approve"))) {
+      rep.approverUserId = who.userId;
+      rep.pass("SUPERVISOR_APPROVED", "Supervisor approval recorded", who.evidence);
+    }
     else rep.review("SUPERVISOR_APPROVAL_REQUIRED", "Shift requires supervisor approval (staff:approve) which is not present", [ev("staff_shifts", shift.id, "requires_supervisor_approval", true)]);
   }
   rep.meta = { shift, member };
@@ -291,6 +295,15 @@ export async function verifyEquipment(executor, p) {
     if (!r) rep.fail("RESERVATION_NOT_FOUND", "Reservation does not exist for this equipment");
     else if (r.status !== need) rep.fail("RESERVATION_STATE_INVALID", `Reservation is ${r.status}; ${action} requires ${need}`, [ev("equipment_reservations", r.id, "status", r.status)]);
     else rep.pass("RESERVATION_STATE_VALID", `Reservation is ${r.status}`, [ev("equipment_reservations", r.id, "status", r.status)]);
+    if (action === "CHECKOUT" && r) {
+      // Checkout is only allowed inside the booked window (with a short lead time), so a unit cannot be taken
+      // days early or after the booking ended and run into someone else's reservation.
+      const now = Date.now();
+      const window = ev("equipment_reservations", r.id, "starts_at..ends_at", `${r.startsAt.toISOString()}..${r.endsAt.toISOString()}`);
+      if (now < r.startsAt.getTime() - CHECKOUT_LEAD_MS) rep.fail("OUTSIDE_RESERVATION_WINDOW", "Reservation window has not started yet", [window]);
+      else if (now > r.endsAt.getTime()) rep.fail("OUTSIDE_RESERVATION_WINDOW", "Reservation window has ended", [window]);
+      else rep.pass("WITHIN_RESERVATION_WINDOW", "Checkout is within the reserved window", [window]);
+    }
     if (action === "CHECKOUT" && item.status !== "AVAILABLE") rep.fail("EQUIPMENT_NOT_AVAILABLE", `Equipment status is ${item.status}`, [ev("equipment", item.id, "status", item.status)]);
   }
   await checkApproval(rep, executor, hospitalId, approval, "equipment:reserve", { required: approvalRequired, label: "equipment approval" });
@@ -356,11 +369,11 @@ export async function verifyTransfer(executor, p) {
       .select({ n: sql`count(*)::int` })
       .from(bedReservations)
       .innerJoin(beds, eq(beds.id, bedReservations.bedId))
-      .where(and(eq(bedReservations.hospitalId, hospitalId), eq(bedReservations.requestRef, t.externalRef), eq(bedReservations.status, "ACTIVE"), eq(beds.wardId, t.toWardId)));
+      .where(and(eq(bedReservations.hospitalId, hospitalId), eq(bedReservations.requestRef, t.externalRef), liveBedReservation(), eq(beds.wardId, t.toWardId)));
     const [free] = await executor
       .select({ n: sql`count(*)::int` })
       .from(beds)
-      .where(and(eq(beds.wardId, t.toWardId), eq(beds.status, "AVAILABLE"), eq(beds.isActive, true), sql`not exists (select 1 from bed_reservations r where r.bed_id = ${beds.id} and r.status = 'ACTIVE')`));
+      .where(and(eq(beds.wardId, t.toWardId), eq(beds.status, "AVAILABLE"), eq(beds.isActive, true), sql`not exists (select 1 from bed_reservations r where r.bed_id = ${beds.id} and r.status = 'ACTIVE' and (r.expires_at is null or r.expires_at > now()))`));
     if (res.n > 0 || free.n > 0) rep.pass("RESOURCE_AVAILABLE", `Receiving ward has ${res.n ? "a reserved bed" : free.n + " free bed(s)"}`, [ev("beds", null, "receiving_ward_free", free.n), ev("bed_reservations", null, "reserved_for_transfer", res.n)]);
     else rep.fail("RECEIVING_RESOURCE_UNAVAILABLE", "No reserved or free bed in the receiving ward", [ev("beds", null, "receiving_ward_free", 0)]);
   }

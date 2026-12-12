@@ -14,7 +14,8 @@ const local = (ms) => new Date(Date.now() + ms - new Date().getTimezoneOffset() 
 function ReserveDialog({ item, wards, onClose }) {
   const idem = useMemo(() => crypto.randomUUID(), []);
   const act = useAction({ invalidate: ["/equipment"], success: "Equipment reserved (verified)" });
-  const { register, handleSubmit, formState: { errors } } = useForm({ resolver: zodResolver(schema), defaultValues: { requestRef: `EQ-${Date.now().toString(36).toUpperCase()}`, startsAt: local(3600e3), endsAt: local(4 * 3600e3) } });
+  const [defaultValues] = useState(() => ({ requestRef: `EQ-${Date.now().toString(36).toUpperCase()}`, startsAt: local(3600e3), endsAt: local(4 * 3600e3) }));
+  const { register, handleSubmit, formState: { errors } } = useForm({ resolver: zodResolver(schema), defaultValues });
   return (
     <Modal title={`Reserve ${item.assetTag}`} onClose={onClose}>
       <form className="space-y-3" noValidate onSubmit={handleSubmit((v) => act.mutate({ path: `/equipment/${item.id}/reserve`, idempotencyKey: idem, body: { requestRef: v.requestRef, startsAt: new Date(v.startsAt).toISOString(), endsAt: new Date(v.endsAt).toISOString(), wardId: v.wardId || null } }, { onSuccess: onClose }))}>

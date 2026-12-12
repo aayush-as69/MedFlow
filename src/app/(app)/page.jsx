@@ -69,7 +69,7 @@ export default function CommandCenter() {
               <Card title="Pending approvals" actions={<Link href="/agents" className="text-xs underline">Review</Link>} pad={false}>
                 {approvals.length === 0 ? <Empty title="No approvals pending" /> : (
                   <ul>{approvals.map((a) => (
-                    <li key={a.id} className="tr px-4 py-2 text-sm"><div className="flex items-center justify-between gap-2"><span className="mono">{a.actionType}</span><StatusBadge status={a.needsEnhancedReview ? "NEEDS_REVIEW" : "PENDING"} /></div><Link className="muted text-xs underline" href={`/agents/${a.executionId}`}>workflow {a.executionId?.slice(0, 8)}</Link></li>
+                    <li key={a.id} className="tr px-4 py-2 text-sm"><div className="flex items-center justify-between gap-2"><span className="mono">{a.actionType}</span><StatusBadge status={a.needsEnhancedReview ? "NEEDS_REVIEW" : "PENDING"} /></div>{a.executionId ? <Link className="muted text-xs underline" href={`/agents/${a.executionId}`}>workflow {a.executionId.slice(0, 8)}</Link> : <Link className="muted text-xs underline" href="/agents">manual action</Link>}</li>
                   ))}</ul>
                 )}
               </Card>

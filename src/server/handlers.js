@@ -3,9 +3,9 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "../db";
 import * as S from "../db/schema";
-import { DEFAULT_SETTINGS, ROLES, WORKFLOW_KINDS } from "./constants";
+import { DEFAULT_SETTINGS, DEMO_PASSWORD, ROLES, SETTING_LIMITS, TRANSFER_APPROVAL_TYPES, WORKFLOW_KINDS, checkSettingValue } from "./constants";
 import {
-  ApiError, SESSION_COOKIE, audit, createSession, destroySession, getSettings, hashPassword, notFound, rateLimit, verifyPassword,
+  ApiError, SESSION_COOKIE, audit, createSession, demoModeOn, destroySession, expireBedReservations, getSettings, hashPassword, notFound, rateLimit, verifyPassword,
 } from "./core";
 import { parse, route } from "./router";
 import * as C from "./commands";
@@ -22,21 +22,42 @@ const uuid = z.string().uuid();
 const limitOf = (q, d = 100, max = 500) => Math.min(Math.max(parseInt(q.limit ?? d, 10) || d, 1), max);
 
 /* ------------------------------------------------------------------- auth */
+const MAX_FAILED_LOGINS = 5;
+const DUMMY_PASSWORD_HASH = hashPassword("medflow-timing-equaliser-never-matches");
+// Session cookies are Secure on HTTPS and in production builds. COOKIE_SECURE=false allows plain-HTTP testing
+// on a non-localhost address; browsers already accept Secure cookies on http://localhost.
+const secureCookies = (ctx) => ctx.req.nextUrl.protocol === "https:" || (process.env.NODE_ENV === "production" && process.env.COOKIE_SECURE !== "false");
 route("POST", "/auth/login", { public: true }, async (ctx) => {
   await ensureSeeded();
   const { email, password } = parse(z.object({ email: z.string().email().max(200), password: z.string().min(1).max(200) }), ctx.body);
-  const rl = rateLimit(`login:${ctx.ip}:${email.toLowerCase()}`, 8, 60_000);
-  if (!rl.ok) throw new ApiError(429, "RATE_LIMITED", `Too many login attempts. Retry in ${rl.retryAfter}s`);
+  // Keyed by account alone as well, so changing the reported address does not buy more guesses at one account.
+  const rl = rateLimit(`login:${email.toLowerCase()}`, 8, 60_000);
+  const rlIp = rateLimit(`login-ip:${ctx.ip}`, 30, 60_000);
+  if (!rl.ok || !rlIp.ok) throw new ApiError(429, "RATE_LIMITED", `Too many login attempts. Retry in ${Math.max(rl.retryAfter ?? 0, rlIp.retryAfter ?? 0)}s`);
   const [u] = await db.select().from(S.users).where(eq(S.users.email, email.toLowerCase()));
   const fail = async (reason, hospitalId, userId) => {
     await audit(null, { hospitalId, ip: ctx.ip, userId }, { action: "auth.login", entityType: "user", entityId: userId, outcome: "DENIED", details: { reason, email } });
     throw new ApiError(401, "INVALID_CREDENTIALS", "Invalid email or password");
   };
-  if (!u || !u.isActive || u.deletedAt) return fail("unknown_or_inactive", u?.hospitalId, u?.id);
+  if (!u || !u.isActive || u.deletedAt) {
+    // Spend the same time as a real check so response timing does not reveal which emails exist.
+    verifyPassword(password, DUMMY_PASSWORD_HASH);
+    return fail("unknown_or_inactive", u?.hospitalId, u?.id);
+  }
   if (u.lockedUntil && u.lockedUntil > new Date()) return fail("locked", u.hospitalId, u.id);
+  if (!demoModeOn()) {
+    // The demo hospital's users share a published password; they can only sign in while demo mode is on.
+    const [h] = await db.select({ isDemo: S.hospitals.isDemo }).from(S.hospitals).where(eq(S.hospitals.id, u.hospitalId));
+    if (h?.isDemo) return fail("demo_mode_off", u.hospitalId, u.id);
+  }
   if (!verifyPassword(password, u.passwordHash)) {
-    const n = u.failedLogins + 1;
-    await db.update(S.users).set({ failedLogins: n, lockedUntil: n >= 5 ? new Date(Date.now() + 15 * 60_000) : null }).where(eq(S.users.id, u.id));
+    // Count the failure in one statement so parallel wrong guesses cannot overwrite each other's count.
+    // Once an earlier lock has run out, counting starts again from 1.
+    const next = sql`(CASE WHEN ${S.users.lockedUntil} IS NOT NULL AND ${S.users.lockedUntil} <= now() THEN 1 ELSE ${S.users.failedLogins} + 1 END)`;
+    await db
+      .update(S.users)
+      .set({ failedLogins: next, lockedUntil: sql`(CASE WHEN ${next} >= ${MAX_FAILED_LOGINS} THEN now() + interval '15 minutes' ELSE NULL END)` })
+      .where(eq(S.users.id, u.id));
     return fail("bad_password", u.hospitalId, u.id);
   }
   await db.update(S.users).set({ failedLogins: 0, lockedUntil: null, lastLoginAt: new Date() }).where(eq(S.users.id, u.id));
@@ -44,7 +65,7 @@ route("POST", "/auth/login", { public: true }, async (ctx) => {
   const { token, maxAge } = await createSession(u.id, ctx.ip, settings["security.session_hours"]);
   await audit(null, { hospitalId: u.hospitalId, userId: u.id, actorLabel: u.displayName, ip: ctx.ip }, { action: "auth.login", entityType: "user", entityId: u.id });
   const res = NextResponse.json({ ok: true });
-  res.cookies.set(SESSION_COOKIE, token, { httpOnly: true, sameSite: "strict", secure: ctx.req.nextUrl.protocol === "https:", path: "/", maxAge });
+  res.cookies.set(SESSION_COOKIE, token, { httpOnly: true, sameSite: "strict", secure: secureCookies(ctx), path: "/", maxAge });
   return res;
 });
 
@@ -52,7 +73,7 @@ route("POST", "/auth/logout", {}, async (ctx) => {
   await destroySession(ctx.req.cookies.get(SESSION_COOKIE)?.value);
   await audit(null, ctx, { action: "auth.logout", entityType: "user", entityId: ctx.userId });
   const res = NextResponse.json({ ok: true });
-  res.cookies.set(SESSION_COOKIE, "", { httpOnly: true, sameSite: "strict", path: "/", maxAge: 0 });
+  res.cookies.set(SESSION_COOKIE, "", { httpOnly: true, sameSite: "strict", secure: secureCookies(ctx), path: "/", maxAge: 0 });
   return res;
 });
 
@@ -65,12 +86,13 @@ route("GET", "/auth/me", {}, async (ctx) => {
 route("GET", "/demo/status", { public: true }, async () => {
   await ensureSeeded();
   const [h] = await db.select().from(S.hospitals).where(eq(S.hospitals.code, "MFD-DEMO"));
-  if (!h || process.env.MEDFLOW_DEMO_MODE === "false") return { demoMode: false };
-  return { demoMode: true, hospital: h.name, password: "medflow-demo", users: Object.entries(DEMO_USERS).map(([role, email]) => ({ role, roleName: ROLES[role].name, email })) };
+  if (!h || !demoModeOn()) return { demoMode: false };
+  return { demoMode: true, hospital: h.name, password: DEMO_PASSWORD, users: Object.entries(DEMO_USERS).map(([role, email]) => ({ role, roleName: ROLES[role].name, email })) };
 });
 
 /* -------------------------------------------------------------- dashboard */
 route("GET", "/dashboard", { perm: "dashboard:read" }, async (ctx) => {
+  await expireBedReservations(db, ctx.hospitalId);
   const [metrics, [h], executions, alerts, approvals] = await Promise.all([
     computeMetrics(ctx.hospitalId),
     db.select().from(S.hospitals).where(eq(S.hospitals.id, ctx.hospitalId)),
@@ -84,6 +106,7 @@ route("GET", "/dashboard", { perm: "dashboard:read" }, async (ctx) => {
 /* ------------------------------------------------------------------- beds */
 route("GET", "/beds", { perm: "beds:read" }, async (ctx) => {
   const h = ctx.hospitalId;
+  await expireBedReservations(db, h);
   const [wardRows, bedRows, res, asg] = await Promise.all([
     db.select().from(S.wards).where(eq(S.wards.hospitalId, h)).orderBy(asc(S.wards.code)),
     db.select().from(S.beds).where(and(eq(S.beds.hospitalId, h), isNull(S.beds.deletedAt))).orderBy(asc(S.beds.label)),
@@ -118,7 +141,8 @@ route("GET", "/staff", { perm: "staff:read" }, async (ctx) => {
   const from = new Date(Date.now() - 24 * 3600_000);
   const [people, quals, shifts, wards] = await Promise.all([
     db.select().from(S.staff).where(and(eq(S.staff.hospitalId, h), isNull(S.staff.deletedAt))).orderBy(asc(S.staff.employeeCode)),
-    db.select().from(S.staffQualifications),
+    // Qualifications have no hospital column; scope them through the staff table so other hospitals' rows never load.
+    db.select({ q: S.staffQualifications }).from(S.staffQualifications).innerJoin(S.staff, eq(S.staff.id, S.staffQualifications.staffId)).where(eq(S.staff.hospitalId, h)).then((rows) => rows.map((r) => r.q)),
     db.select().from(S.staffShifts).where(and(eq(S.staffShifts.hospitalId, h), sql`${S.staffShifts.endsAt} > ${from}`, ne(S.staffShifts.status, "CANCELLED"))).orderBy(asc(S.staffShifts.startsAt)),
     db.select().from(S.wards).where(eq(S.wards.hospitalId, h)),
   ]);
@@ -182,7 +206,7 @@ route("GET", "/transfers", { perm: "transfers:read" }, async (ctx) => {
   const [rows, wards, apv, settings] = await Promise.all([
     db.select().from(S.transferRequests).where(eq(S.transferRequests.hospitalId, h)).orderBy(desc(S.transferRequests.requestedAt)),
     db.select().from(S.wards).where(eq(S.wards.hospitalId, h)),
-    db.select().from(S.transferApprovals),
+    db.select({ a: S.transferApprovals }).from(S.transferApprovals).innerJoin(S.transferRequests, eq(S.transferRequests.id, S.transferApprovals.transferId)).where(eq(S.transferRequests.hospitalId, h)).then((rows) => rows.map((r) => r.a)),
     getSettings(h),
   ]);
   const wb = Object.fromEntries(wards.map((w) => [w.id, w.code]));
@@ -201,7 +225,7 @@ route("POST", "/transfers", { perm: "transfers:manage" }, async (ctx) => {
   return unwrap(await C.createTransfer(ctx, { ...b, idempotencyKey: ctx.idempotencyKey }), "Transfer created");
 });
 route("POST", "/transfers/:id/approve", { perm: "transfers:approve" }, async (ctx) => {
-  const b = parse(z.object({ approvalType: z.enum(["SENDING_UNIT", "BED_MANAGEMENT", "RECEIVING_UNIT"]) }), ctx.body);
+  const b = parse(z.object({ approvalType: z.enum(TRANSFER_APPROVAL_TYPES) }), ctx.body);
   return { data: await C.recordTransferApproval(ctx, ctx.params.id, b.approvalType) };
 });
 route("POST", "/transfers/:id/advance", { perm: "transfers:manage" }, async (ctx) => {
@@ -246,7 +270,8 @@ route("POST", "/discharge/:id/complete", { perm: "discharge:complete" }, async (
 /* ----------------------------------------------------------------- agents */
 route("GET", "/agents/registry", { perm: "agents:read" }, async () => ({ agents: AGENT_META, kinds: WORKFLOW_KINDS }));
 route("GET", "/agents/executions", { perm: "agents:read" }, async (ctx) => {
-  await recoverStale(ctx).catch(() => []);
+  // Listing executions is a read. Recovery runs from POST /agents/recover or a per-execution resume, so a
+  // read-only role (such as the auditor) can no longer drive workflows forward by opening this page.
   const conds = [eq(S.agentExecutions.hospitalId, ctx.hospitalId)];
   if (ctx.query.status) conds.push(eq(S.agentExecutions.status, ctx.query.status));
   const rows = await db.select({ e: S.agentExecutions, requester: S.users.displayName }).from(S.agentExecutions).leftJoin(S.users, eq(S.users.id, S.agentExecutions.requestedBy)).where(and(...conds)).orderBy(desc(S.agentExecutions.createdAt)).limit(limitOf(ctx.query, 50));
@@ -273,7 +298,9 @@ route("GET", "/approvals", { perm: "approvals:read" }, async (ctx) => {
   const rows = await db.select().from(S.approvalRequests).where(and(...conds)).orderBy(desc(S.approvalRequests.createdAt)).limit(limitOf(ctx.query, 100));
   const vids = rows.map((r) => r.verificationId).filter(Boolean);
   const vers = vids.length ? await db.select().from(S.verificationResults).where(inArray(S.verificationResults.id, vids)) : [];
-  return { approvals: rows.map((r) => ({ ...r, verification: vers.find((v) => v.id === r.verificationId) ?? null, canDecide: ctx.user.permissions.includes(r.requiredPermission) })) };
+  const fourEyes = (await getSettings(ctx.hospitalId))["workflow.four_eyes"];
+  const ownRequest = (r) => r.requestedBy === ctx.userId && (fourEyes || !r.executionId);
+  return { approvals: rows.map((r) => ({ ...r, verification: vers.find((v) => v.id === r.verificationId) ?? null, canDecide: ctx.user.permissions.includes(r.requiredPermission) && !ownRequest(r) })) };
 });
 route("POST", "/approvals/:id/decide", { perm: "approvals:decide" }, async (ctx) => {
   const b = parse(z.object({ decision: z.enum(["APPROVED", "REJECTED"]), note: z.string().max(300).optional() }), ctx.body);
@@ -360,15 +387,12 @@ route("PATCH", "/admin/users/:id", { perm: "users:manage" }, async (ctx) => {
   return { data: { id: rows[0].id } };
 });
 
-route("GET", "/admin/settings", { perm: "settings:manage" }, async (ctx) => ({ settings: await getSettings(ctx.hospitalId), defaults: DEFAULT_SETTINGS, llm: { geminiConfigured: !!process.env.GEMINI_API_KEY, openaiConfigured: !!process.env.OPENAI_API_KEY } }));
+route("GET", "/admin/settings", { perm: "settings:manage" }, async (ctx) => ({ settings: await getSettings(ctx.hospitalId), defaults: DEFAULT_SETTINGS, limits: SETTING_LIMITS, llm: { geminiConfigured: !!process.env.GEMINI_API_KEY, openaiConfigured: !!process.env.OPENAI_API_KEY } }));
 route("PUT", "/admin/settings", { perm: "settings:manage" }, async (ctx) => {
   const b = parse(z.object({ key: z.string(), value: z.any() }), ctx.body);
-  if (!(b.key in DEFAULT_SETTINGS)) throw new ApiError(400, "VALIDATION_ERROR", "Unknown setting key");
-  const def = DEFAULT_SETTINGS[b.key];
-  const okType = Array.isArray(def) ? Array.isArray(b.value) && b.value.every((x) => typeof x === "string") : typeof b.value === typeof def;
-  if (!okType) throw new ApiError(400, "VALIDATION_ERROR", `Value must be of type ${Array.isArray(def) ? "string[]" : typeof def}`);
-  if (b.key === "agent.llm_provider" && !["none", "gemini", "openai"].includes(b.value)) throw new ApiError(400, "VALIDATION_ERROR", "Provider must be none, gemini or openai");
-  if (typeof def === "number" && (!Number.isFinite(b.value) || b.value < 0)) throw new ApiError(400, "VALIDATION_ERROR", "Value must be a non-negative number");
+  const [h] = await db.select({ isDemo: S.hospitals.isDemo }).from(S.hospitals).where(eq(S.hospitals.id, ctx.hospitalId));
+  const problem = checkSettingValue(b.key, b.value, { isDemo: !!h?.isDemo && demoModeOn() });
+  if (problem) throw new ApiError(400, "VALIDATION_ERROR", problem);
   const prev = (await getSettings(ctx.hospitalId))[b.key];
   await db.insert(S.systemSettings).values({ hospitalId: ctx.hospitalId, key: b.key, value: b.value, updatedBy: ctx.userId }).onConflictDoUpdate({ target: [S.systemSettings.hospitalId, S.systemSettings.key], set: { value: b.value, updatedBy: ctx.userId, updatedAt: new Date() } });
   await audit(null, ctx, { action: "settings.update", entityType: "system_settings", entityId: b.key, details: { from: prev, to: b.value } });
@@ -379,7 +403,7 @@ route("POST", "/admin/retention/run", { perm: "settings:manage" }, async (ctx) =
   const days = (n) => new Date(Date.now() - n * 86400_000);
   const n = await db.delete(S.notifications).where(and(eq(S.notifications.hospitalId, ctx.hospitalId), eq(S.notifications.status, "RESOLVED"), lt(S.notifications.updatedAt, days(s["retention.notification_days"])))).returning({ id: S.notifications.id });
   const e = await db.delete(S.agentExecutions).where(and(eq(S.agentExecutions.hospitalId, ctx.hospitalId), inArray(S.agentExecutions.status, ["COMPLETED", "REJECTED", "CANCELLED"]), lt(S.agentExecutions.updatedAt, days(s["retention.execution_days"])))).returning({ id: S.agentExecutions.id });
-  const a = await db.delete(S.auditEvents).where(and(eq(S.auditEvents.hospitalId, ctx.hospitalId), lt(S.auditEvents.createdAt, days(s["retention.audit_days"])))).returning({ id: S.auditEvents.id });
+  const a = await db.delete(S.auditEvents).where(and(eq(S.auditEvents.hospitalId, ctx.hospitalId), lt(S.auditEvents.createdAt, days(Math.max(SETTING_LIMITS["retention.audit_days"].min, Number(s["retention.audit_days"]) || DEFAULT_SETTINGS["retention.audit_days"]))))).returning({ id: S.auditEvents.id });
   const out = { notificationsDeleted: n.length, executionsDeleted: e.length, auditEventsDeleted: a.length };
   await audit(null, ctx, { action: "retention.run", entityType: "system", details: out });
   return out;
@@ -388,13 +412,13 @@ route("POST", "/admin/retention/run", { perm: "settings:manage" }, async (ctx) =
 /* ------------------------------------------------------------------- demo */
 async function requireDemoHospital(ctx) {
   const [h] = await db.select().from(S.hospitals).where(eq(S.hospitals.id, ctx.hospitalId));
-  if (!h?.isDemo) throw new ApiError(403, "NOT_DEMO", "Demo operations are only available for the synthetic demo hospital");
+  if (!h?.isDemo || !demoModeOn()) throw new ApiError(403, "NOT_DEMO", "Demo operations are only available for the synthetic demo hospital in demo mode");
 }
 route("POST", "/demo/reset", { perm: "demo:manage" }, async (ctx) => {
   await requireDemoHospital(ctx);
   const r = await seedDemo({ reset: true });
   const res = NextResponse.json({ ok: true, reseeded: r.seeded, note: "Demo data reset. Sessions were cleared; please sign in again." });
-  res.cookies.set(SESSION_COOKIE, "", { path: "/", maxAge: 0 });
+  res.cookies.set(SESSION_COOKIE, "", { httpOnly: true, sameSite: "strict", secure: secureCookies(ctx), path: "/", maxAge: 0 });
   return res;
 });
 route("GET", "/demo/scenarios", { perm: "demo:manage" }, async () => ({ scenarios: SCENARIOS }));

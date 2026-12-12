@@ -92,6 +92,54 @@ export const DEFAULT_SETTINGS = {
   "security.session_hours": 8,
 };
 
+export const TRANSFER_APPROVAL_TYPES = ["SENDING_UNIT", "BED_MANAGEMENT", "RECEIVING_UNIT"];
+
+// Allowed values for each setting. The settings endpoint rejects anything outside these limits, so an admin
+// cannot switch a safety rule off by setting it to 0, a negative number or an empty list.
+export const SETTING_LIMITS = {
+  "bed.require_assignment_approval": { type: "boolean" },
+  "staff.min_rest_hours": { type: "number", min: 0, max: 24 },
+  "staff.hours_warning_ratio": { type: "number", min: 0.1, max: 1 },
+  "transfer.required_approvals": { type: "list", values: TRANSFER_APPROVAL_TYPES, minItems: 1 },
+  "transfer.default_sla_minutes": { type: "number", min: 5, max: 1440, integer: true },
+  "workflow.max_attempts": { type: "number", min: 1, max: 10, integer: true },
+  "workflow.timeout_seconds": { type: "number", min: 30, max: 3600, integer: true },
+  "workflow.four_eyes": { type: "boolean", lockedOnOutsideDemo: true },
+  "workflow.min_confidence": { type: "number", min: 0, max: 1 },
+  "agent.llm_provider": { type: "enum", values: ["none", "gemini", "openai"] },
+  "retention.notification_days": { type: "number", min: 1, max: 3650, integer: true },
+  "retention.execution_days": { type: "number", min: 7, max: 3650, integer: true },
+  // Audit history is kept for at least a year; it can never be emptied from the settings screen.
+  "retention.audit_days": { type: "number", min: 365, max: 3650, integer: true },
+  "security.session_hours": { type: "number", min: 1, max: 24 },
+};
+
+// Returns an error message, or null when the value is allowed.
+export function checkSettingValue(key, value, { isDemo = false } = {}) {
+  const rule = SETTING_LIMITS[key];
+  if (!rule) return "Unknown setting key";
+  switch (rule.type) {
+    case "boolean":
+      if (typeof value !== "boolean") return "Value must be true or false";
+      if (rule.lockedOnOutsideDemo && !isDemo && value === false) return "This safeguard can only be turned off in the demo hospital";
+      return null;
+    case "number":
+      if (typeof value !== "number" || !Number.isFinite(value)) return "Value must be a number";
+      if (rule.integer && !Number.isInteger(value)) return "Value must be a whole number";
+      if (value < rule.min || value > rule.max) return `Value must be between ${rule.min} and ${rule.max}`;
+      return null;
+    case "enum":
+      return rule.values.includes(value) ? null : `Value must be one of ${rule.values.join(", ")}`;
+    case "list":
+      if (!Array.isArray(value) || !value.every((x) => rule.values.includes(x))) return `Each value must be one of ${rule.values.join(", ")}`;
+      if (value.length < rule.minItems) return `At least ${rule.minItems} value is required`;
+      if (new Set(value).size !== value.length) return "Values must not repeat";
+      return null;
+    default:
+      return "Unsupported setting";
+  }
+}
+
 // Durable workflow state machine.
 export const WORKFLOW_TRANSITIONS = {
   REQUESTED: ["PLANNING", "CANCELLED", "FAILED", "RECOVERY_PENDING", "TIMED_OUT"],
@@ -99,7 +147,8 @@ export const WORKFLOW_TRANSITIONS = {
   AGENT_EXECUTION: ["VERIFICATION", "FAILED", "CANCELLED", "TIMED_OUT", "RECOVERY_PENDING"],
   VERIFICATION: ["AWAITING_APPROVAL", "COMPLETED", "REJECTED", "NEEDS_REVIEW", "FAILED", "CANCELLED", "TIMED_OUT", "RECOVERY_PENDING"],
   AWAITING_APPROVAL: ["COMMITTING", "REJECTED", "CANCELLED", "TIMED_OUT"],
-  COMMITTING: ["COMPLETED", "REJECTED", "FAILED", "RECOVERY_PENDING", "TIMED_OUT"],
+  // No TIMED_OUT here: the commit may already be written, so a slow commit is recovered (idempotently), never abandoned.
+  COMMITTING: ["COMPLETED", "REJECTED", "FAILED", "RECOVERY_PENDING"],
   RECOVERY_PENDING: ["PLANNING", "AGENT_EXECUTION", "VERIFICATION", "COMMITTING", "FAILED", "CANCELLED", "TIMED_OUT"],
   NEEDS_REVIEW: ["CANCELLED"],
   COMPLETED: [],
@@ -109,7 +158,8 @@ export const WORKFLOW_TRANSITIONS = {
   TIMED_OUT: ["RECOVERY_PENDING"],
 };
 
-export const TERMINAL_STATES = ["COMPLETED", "REJECTED", "CANCELLED", "NEEDS_REVIEW"];
+// States in which a workflow stops running (FAILED and TIMED_OUT can still be resumed by a person).
+export const TERMINAL_STATES = ["COMPLETED", "REJECTED", "FAILED", "CANCELLED", "TIMED_OUT", "NEEDS_REVIEW"];
 export const ACTIVE_STATES = ["REQUESTED", "PLANNING", "AGENT_EXECUTION", "VERIFICATION", "COMMITTING"];
 
 export const WORKFLOW_KINDS = [
