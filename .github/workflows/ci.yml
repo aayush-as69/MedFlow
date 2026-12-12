@@ -1,0 +1,30 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: app_db }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/app_db
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npx drizzle-kit push --force
+      - run: npx next typegen
+      - run: npx tsc --noEmit
+      - run: npm run build
+      - name: Start server and run integration tests + agent evaluation
+        run: |
+          npx next start -p 3111 &
+          npx wait-on -t 60000 http://127.0.0.1:3111/api/health
+          BASE_URL=http://127.0.0.1:3111 node --test tests/api.test.mjs
+          sleep 61
+          BASE_URL=http://127.0.0.1:3111 node tests/eval.mjs
