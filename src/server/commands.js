@@ -18,6 +18,7 @@ import {
   transferApprovals,
   transferRequests,
   transportRequests,
+  wards,
 } from "../db/schema";
 import { ApiError, audit, notFound, raiseNotification } from "./core";
 import { APPROVAL_PERMISSION, recordVerification, verifyAction, verifyCustodyRecorded, verifyEquipment } from "./verification";
@@ -217,6 +218,16 @@ export async function unassignShift(ctx, shiftId) {
 
 /* ---------------------------------------------------------------- equipment */
 export async function reserveEquipment(ctx, i) {
+  // The ward and discharge are stored on the reservation and later drive custody moves, so they have to belong
+  // to the caller's hospital.
+  if (i.wardId) {
+    const [w] = await db.select({ id: wards.id }).from(wards).where(and(eq(wards.id, i.wardId), eq(wards.hospitalId, ctx.hospitalId)));
+    if (!w) throw notFound("Ward");
+  }
+  if (i.dischargeId) {
+    const [d] = await db.select({ id: dischargeAuthorizations.id }).from(dischargeAuthorizations).where(and(eq(dischargeAuthorizations.id, i.dischargeId), eq(dischargeAuthorizations.hospitalId, ctx.hospitalId)));
+    if (!d) throw notFound("Discharge record");
+  }
   return execute(
     ctx,
     { type: "RESERVE_EQUIPMENT", params: { equipmentId: i.equipmentId, startsAt: i.startsAt, endsAt: i.endsAt } },
@@ -289,9 +300,12 @@ export async function setMaintenance(ctx, equipmentId, { start, reason, expected
     const now = new Date();
     if (start) {
       if (item.status === "IN_USE") throw new ApiError(409, "EQUIPMENT_IN_USE", "Return equipment before starting maintenance");
+      if (item.status !== "AVAILABLE") throw new ApiError(409, "INVALID_STATE", `Maintenance can only start on AVAILABLE equipment (status is ${item.status})`);
       await tx.insert(equipmentMaintenance).values({ hospitalId: ctx.hospitalId, equipmentId, status: "IN_PROGRESS", reason, expectedEndAt: expectedEndAt ? new Date(expectedEndAt) : null });
       await tx.update(equipment).set({ status: "MAINTENANCE", version: sql`${equipment.version} + 1`, updatedAt: now }).where(eq(equipment.id, equipmentId));
     } else {
+      // Ending maintenance must not turn a retired or checked-out unit back into an available one.
+      if (item.status !== "MAINTENANCE") throw new ApiError(409, "INVALID_STATE", `Equipment is not in maintenance (status is ${item.status})`);
       await tx.update(equipmentMaintenance).set({ status: "COMPLETED", completedAt: now, updatedAt: now }).where(and(eq(equipmentMaintenance.equipmentId, equipmentId), inArray(equipmentMaintenance.status, ["SCHEDULED", "IN_PROGRESS"])));
       await tx.update(equipment).set({ status: "AVAILABLE", version: sql`${equipment.version} + 1`, updatedAt: now }).where(eq(equipment.id, equipmentId));
     }
@@ -349,10 +363,20 @@ export async function advanceTransfer(ctx, i) {
         if (i.targetStatus === "ACCEPTED") Object.assign(patch, { receivingAckAt: now, receivingAckBy: ctx.userId ?? null });
         if (i.targetStatus === "COMPLETED") patch.completedAt = now;
         const [t] = await tx.update(transferRequests).set(patch).where(eq(transferRequests.id, i.transferId)).returning();
+        // The bed held for this transfer has done its job once the patient arrives; leaving it ACTIVE kept the
+        // bed blocked and counted against ward capacity.
+        if (i.targetStatus === "COMPLETED") await settleTransferReservations(tx, ctx.hospitalId, t.externalRef, "CONVERTED");
         return t;
       },
     },
   );
+}
+
+async function settleTransferReservations(tx, hospitalId, externalRef, status) {
+  return tx
+    .update(bedReservations)
+    .set({ status, updatedAt: new Date() })
+    .where(and(eq(bedReservations.hospitalId, hospitalId), eq(bedReservations.requestRef, externalRef), eq(bedReservations.status, "ACTIVE")));
 }
 
 export async function recordHandoff(ctx, transferId) {
@@ -372,6 +396,7 @@ export async function cancelTransfer(ctx, transferId) {
     if (!t) throw notFound("Transfer");
     if (["COMPLETED", "CANCELLED"].includes(t.status)) throw new ApiError(409, "INVALID_STATE", `Transfer is ${t.status}`);
     await tx.update(transferRequests).set({ status: "CANCELLED", updatedAt: new Date() }).where(eq(transferRequests.id, t.id));
+    await settleTransferReservations(tx, ctx.hospitalId, t.externalRef, "RELEASED");
     await audit(tx, ctx, { action: "transfer.cancel", entityType: "transfer", entityId: t.id });
     return { id: t.id, status: "CANCELLED" };
   });
@@ -399,6 +424,9 @@ export async function confirmTransport(ctx, dischargeId, { mode, scheduledAt }) 
   return db.transaction(async (tx) => {
     const [d] = await tx.select().from(dischargeAuthorizations).where(and(eq(dischargeAuthorizations.id, dischargeId), eq(dischargeAuthorizations.hospitalId, ctx.hospitalId))).for("update");
     if (!d) throw notFound("Discharge record");
+    if (d.status !== "AUTHORIZED") throw new ApiError(409, "INVALID_STATE", `Transport can only be confirmed for an AUTHORIZED discharge (status is ${d.status})`);
+    const [open] = await tx.select({ id: transportRequests.id }).from(transportRequests).where(and(eq(transportRequests.dischargeId, dischargeId), inArray(transportRequests.status, ["REQUESTED", "CONFIRMED"])));
+    if (open) throw new ApiError(409, "TRANSPORT_ALREADY_CONFIRMED", "Transport is already booked for this discharge");
     const [tr] = await tx.insert(transportRequests).values({ hospitalId: ctx.hospitalId, dischargeId, mode, status: "CONFIRMED", scheduledAt: scheduledAt ? new Date(scheduledAt) : null, confirmedBy: ctx.userId }).returning();
     await tx.update(dischargeTasks).set({ status: "DONE", completedBy: ctx.userId, completedAt: new Date(), updatedAt: new Date() }).where(and(eq(dischargeTasks.dischargeId, dischargeId), eq(dischargeTasks.taskType, "TRANSPORT_BOOKING")));
     await audit(tx, ctx, { action: "discharge.transport.confirm", entityType: "discharge", entityId: dischargeId, details: { mode } });

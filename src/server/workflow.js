@@ -6,7 +6,7 @@ import { db } from "../db";
 import { agentExecutions, agentMessages, agentTasks, approvalRequests, deadLetters, hospitals, verificationResults } from "../db/schema";
 import { AGENTS, AGENT_META, agentInputFor, agentOutputSchema, interpretRequest, makeToolbox, planTasks } from "./agents";
 import { ApiError, audit, getSettings, notFound, raiseNotification, userHasPermission } from "./core";
-import { ACTIVE_STATES, WORKFLOW_KINDS, WORKFLOW_TRANSITIONS } from "./constants";
+import { ACTIVE_STATES, TERMINAL_STATES, WORKFLOW_KINDS, WORKFLOW_TRANSITIONS } from "./constants";
 import { narrate } from "./llm";
 import {
   advanceTransfer, assignBed, assignStaff, cancelEquipmentReservation, completeDischargeLogistics, createTransfer, releaseReservation, reserveBed, reserveEquipment,
@@ -29,7 +29,7 @@ async function load(id) {
 async function cas(ex, to, extra = {}) {
   const from = ex.status;
   if (!WORKFLOW_TRANSITIONS[from]?.includes(to)) throw new Error(`Illegal workflow transition ${from} → ${to}`);
-  const terminal = ["COMPLETED", "REJECTED", "FAILED", "CANCELLED", "TIMED_OUT", "NEEDS_REVIEW"].includes(to);
+  const terminal = TERMINAL_STATES.includes(to);
   const rows = await db
     .update(agentExecutions)
     .set({ status: to, updatedAt: new Date(), ...(terminal ? { finishedAt: new Date() } : {}), ...extra })
@@ -144,7 +144,7 @@ async function drive(id, ctx) {
       await cas(ex, "CANCELLED", { error: "Cancelled by user" });
       return;
     }
-    if (ex.timeoutAt && ex.timeoutAt < new Date() && ACTIVE_STATES.includes(ex.status)) {
+    if (ex.timeoutAt && ex.timeoutAt < new Date() && ACTIVE_STATES.includes(ex.status) && WORKFLOW_TRANSITIONS[ex.status]?.includes("TIMED_OUT")) {
       ex = await cas(ex, "TIMED_OUT", { error: "Execution timeout exceeded" });
       await raiseNotification(db, ex.hospitalId, { kind: "ALERT", severity: "WARNING", category: "WORKFLOW", title: `Workflow ${ex.kind} timed out`, entityType: "agent_execution", entityId: ex.id, dedupeKey: `wf-timeout:${ex.id}` });
       return;
@@ -466,10 +466,11 @@ export async function resumeExecution(ctx, id) {
   return { result: res, execution: await load(id) };
 }
 
-let lastSweep = 0;
+// Throttle per hospital: one hospital's sweep must not suppress another's.
+const lastSweep = new Map();
 export async function recoverStale(ctx, { force = false } = {}) {
-  if (!force && Date.now() - lastSweep < 30_000) return [];
-  lastSweep = Date.now();
+  if (!force && Date.now() - (lastSweep.get(ctx.hospitalId) ?? 0) < 30_000) return [];
+  lastSweep.set(ctx.hospitalId, Date.now());
   const cutoff = new Date(Date.now() - 15_000);
   const rows = await db
     .select()

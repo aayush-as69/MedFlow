@@ -8,7 +8,7 @@ import {
   bedAssignments, bedReservations, beds, dischargeAuthorizations, dischargeTasks, equipment, equipmentMaintenance,
   equipmentReservations, staff, staffQualifications, staffShifts, transferApprovals, transferRequests, wards,
 } from "../db/schema";
-import { getSettings } from "./core";
+import { expireBedReservations, getSettings } from "./core";
 import { computeMetrics } from "./metrics";
 
 export const ACTION_TYPES = ["RESERVE_BED", "ASSIGN_BED", "RESERVE_EQUIPMENT", "ASSIGN_STAFF", "CREATE_TRANSFER", "ADVANCE_TRANSFER", "COMPLETE_DISCHARGE_LOGISTICS"];
@@ -61,6 +61,7 @@ const ref = (table, id, field, value) => ({ table, id: id ?? null, field: field 
 /* --------------------------------------------------------------- bed agent */
 async function bedAgent({ hospitalId, params, faults }, tools) {
   const req = params.requirement ?? {};
+  await expireBedReservations(db, hospitalId);
   const free = await tools.call("list_available_beds", { wardId: req.wardId ?? null }, () =>
     db.select({ bed: beds, ward: wards }).from(beds).innerJoin(wards, eq(wards.id, beds.wardId))
       .where(and(eq(beds.hospitalId, hospitalId), eq(beds.status, "AVAILABLE"), eq(beds.isActive, true), isNull(beds.deletedAt), noReservation, noAssignment)),
@@ -245,17 +246,22 @@ export async function opsAgent({ hospitalId }, tools) {
 export const AGENTS = { bed_agent: bedAgent, staff_agent: staffAgent, equipment_agent: equipmentAgent, transfer_agent: transferAgent, discharge_agent: dischargeAgent, ops_agent: opsAgent };
 
 /* --------------------------------------------------------------- supervisor */
+// Specific resource words come before the generic "bed/ward" words, and the kind with the most matching words
+// wins. Before, "move the infusion pump to ward 3" or "nurse cover for the ICU ward" went to bed assignment
+// because "ward" was tested first.
 const KEYWORDS = [
-  [/discharg/i, "DISCHARGE_COMPLETION"],
-  [/transfer|handoff/i, "TRANSFER_COORDINATION"],
-  [/bed|ward|admission/i, "BED_ASSIGNMENT"],
-  [/equipment|ventilator|pump|wheelchair|monitor|infusion/i, "EQUIPMENT_ALLOCATION"],
-  [/staff|shift|roster|coverage|nurse/i, "STAFF_COVERAGE"],
+  [/discharg/gi, "DISCHARGE_COMPLETION"],
+  [/transfer|handoff/gi, "TRANSFER_COORDINATION"],
+  [/equipment|ventilator|pump|wheelchair|monitor|infusion/gi, "EQUIPMENT_ALLOCATION"],
+  [/staff|shift|roster|coverage|cover\b|nurse/gi, "STAFF_COVERAGE"],
+  [/\bbeds?\b|\bwards?\b|admission/gi, "BED_ASSIGNMENT"],
 ];
 
 export function interpretRequest(kind, text) {
   if (kind) return { kind, method: "explicit", confidence: 1 };
-  for (const [re, k] of KEYWORDS) if (re.test(text ?? "")) return { kind: k, method: "keyword", confidence: 0.7 };
+  const scored = KEYWORDS.map(([re, k], order) => ({ kind: k, order, hits: (String(text ?? "").match(re) ?? []).length })).filter((x) => x.hits > 0);
+  scored.sort((a, b) => b.hits - a.hits || a.order - b.order);
+  if (scored.length) return { kind: scored[0].kind, method: "keyword", confidence: scored.length > 1 && scored[1].hits === scored[0].hits ? 0.55 : 0.7 };
   return { kind: "OPS_REVIEW", method: "default", confidence: 0.5 };
 }
 

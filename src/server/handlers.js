@@ -5,7 +5,7 @@ import { db } from "../db";
 import * as S from "../db/schema";
 import { DEFAULT_SETTINGS, DEMO_PASSWORD, ROLES, SETTING_LIMITS, TRANSFER_APPROVAL_TYPES, WORKFLOW_KINDS, checkSettingValue } from "./constants";
 import {
-  ApiError, SESSION_COOKIE, audit, createSession, demoModeOn, destroySession, getSettings, hashPassword, notFound, rateLimit, verifyPassword,
+  ApiError, SESSION_COOKIE, audit, createSession, demoModeOn, destroySession, expireBedReservations, getSettings, hashPassword, notFound, rateLimit, verifyPassword,
 } from "./core";
 import { parse, route } from "./router";
 import * as C from "./commands";
@@ -92,6 +92,7 @@ route("GET", "/demo/status", { public: true }, async () => {
 
 /* -------------------------------------------------------------- dashboard */
 route("GET", "/dashboard", { perm: "dashboard:read" }, async (ctx) => {
+  await expireBedReservations(db, ctx.hospitalId);
   const [metrics, [h], executions, alerts, approvals] = await Promise.all([
     computeMetrics(ctx.hospitalId),
     db.select().from(S.hospitals).where(eq(S.hospitals.id, ctx.hospitalId)),
@@ -105,6 +106,7 @@ route("GET", "/dashboard", { perm: "dashboard:read" }, async (ctx) => {
 /* ------------------------------------------------------------------- beds */
 route("GET", "/beds", { perm: "beds:read" }, async (ctx) => {
   const h = ctx.hospitalId;
+  await expireBedReservations(db, h);
   const [wardRows, bedRows, res, asg] = await Promise.all([
     db.select().from(S.wards).where(eq(S.wards.hospitalId, h)).orderBy(asc(S.wards.code)),
     db.select().from(S.beds).where(and(eq(S.beds.hospitalId, h), isNull(S.beds.deletedAt))).orderBy(asc(S.beds.label)),
@@ -139,7 +141,8 @@ route("GET", "/staff", { perm: "staff:read" }, async (ctx) => {
   const from = new Date(Date.now() - 24 * 3600_000);
   const [people, quals, shifts, wards] = await Promise.all([
     db.select().from(S.staff).where(and(eq(S.staff.hospitalId, h), isNull(S.staff.deletedAt))).orderBy(asc(S.staff.employeeCode)),
-    db.select().from(S.staffQualifications),
+    // Qualifications have no hospital column; scope them through the staff table so other hospitals' rows never load.
+    db.select({ q: S.staffQualifications }).from(S.staffQualifications).innerJoin(S.staff, eq(S.staff.id, S.staffQualifications.staffId)).where(eq(S.staff.hospitalId, h)).then((rows) => rows.map((r) => r.q)),
     db.select().from(S.staffShifts).where(and(eq(S.staffShifts.hospitalId, h), sql`${S.staffShifts.endsAt} > ${from}`, ne(S.staffShifts.status, "CANCELLED"))).orderBy(asc(S.staffShifts.startsAt)),
     db.select().from(S.wards).where(eq(S.wards.hospitalId, h)),
   ]);
@@ -203,7 +206,7 @@ route("GET", "/transfers", { perm: "transfers:read" }, async (ctx) => {
   const [rows, wards, apv, settings] = await Promise.all([
     db.select().from(S.transferRequests).where(eq(S.transferRequests.hospitalId, h)).orderBy(desc(S.transferRequests.requestedAt)),
     db.select().from(S.wards).where(eq(S.wards.hospitalId, h)),
-    db.select().from(S.transferApprovals),
+    db.select({ a: S.transferApprovals }).from(S.transferApprovals).innerJoin(S.transferRequests, eq(S.transferRequests.id, S.transferApprovals.transferId)).where(eq(S.transferRequests.hospitalId, h)).then((rows) => rows.map((r) => r.a)),
     getSettings(h),
   ]);
   const wb = Object.fromEntries(wards.map((w) => [w.id, w.code]));
@@ -267,7 +270,8 @@ route("POST", "/discharge/:id/complete", { perm: "discharge:complete" }, async (
 /* ----------------------------------------------------------------- agents */
 route("GET", "/agents/registry", { perm: "agents:read" }, async () => ({ agents: AGENT_META, kinds: WORKFLOW_KINDS }));
 route("GET", "/agents/executions", { perm: "agents:read" }, async (ctx) => {
-  await recoverStale(ctx).catch(() => []);
+  // Listing executions is a read. Recovery runs from POST /agents/recover or a per-execution resume, so a
+  // read-only role (such as the auditor) can no longer drive workflows forward by opening this page.
   const conds = [eq(S.agentExecutions.hospitalId, ctx.hospitalId)];
   if (ctx.query.status) conds.push(eq(S.agentExecutions.status, ctx.query.status));
   const rows = await db.select({ e: S.agentExecutions, requester: S.users.displayName }).from(S.agentExecutions).leftJoin(S.users, eq(S.users.id, S.agentExecutions.requestedBy)).where(and(...conds)).orderBy(desc(S.agentExecutions.createdAt)).limit(limitOf(ctx.query, 50));

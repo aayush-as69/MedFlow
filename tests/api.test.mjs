@@ -271,7 +271,7 @@ describe("staff, equipment, discharge verification rules (manual path)", () => {
   it("equipment: overlapping reservation conflicts; checkout creates a custody record; return reconciles", async () => {
     const { body } = await equipment.get("/equipment");
     const pump = body.equipment.find((e) => e.assetTag === "INF-001");
-    const s = new Date(Date.now() + 3600e3).toISOString(), e = new Date(Date.now() + 7200e3).toISOString();
+    const s = new Date(Date.now() + 10 * 60e3).toISOString(), e = new Date(Date.now() + 7200e3).toISOString();
     const a = await equipment.post(`/equipment/${pump.id}/reserve`, { startsAt: s, endsAt: e, requestRef: `EQ-${uid()}` });
     assert.equal(a.status, 200);
     const b = await equipment.post(`/equipment/${pump.id}/reserve`, { startsAt: s, endsAt: e, requestRef: `EQ-${uid()}` });
@@ -465,5 +465,60 @@ describe("dashboard & analytics come from the database", () => {
   });
   it("analytics endpoint responds for authorized roles only", async () => {
     assert.equal((await auditor.get("/analytics")).status, 200);
+  });
+});
+
+describe("state rules from the code review", () => {
+  const dbPool = () => new pg.Pool({ connectionString: process.env.DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:5432/app_db" });
+  const unitWith = async (status) => (await equipment.get("/equipment")).body.equipment.find((e) => e.status === status && !e.reservations.some((r) => ["ACTIVE", "CHECKED_OUT"].includes(r.status)));
+
+  it("an expired bed hold no longer blocks the bed", async () => {
+    const bed = await firstFreeBed("STANDARD", "MED-A");
+    const r = await beds.post(`/beds/${bed.id}/reserve`, { requestRef: `EXP-${uid()}`, requirement: { bedType: "STANDARD" } });
+    assert.equal(r.status, 200);
+    const pool = dbPool();
+    await pool.query("update bed_reservations set expires_at = now() - interval '1 minute' where id = $1", [r.body.data.id]);
+    await pool.end();
+    const listed = (await beds.get("/beds")).body.wards.flatMap((w) => w.beds).find((b) => b.id === bed.id);
+    assert.equal(listed.reservation ?? null, null, "expired hold is not shown");
+    const again = await beds.post(`/beds/${bed.id}/reserve`, { requestRef: `EXP2-${uid()}`, requirement: { bedType: "STANDARD" } });
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    await beds.post(`/reservations/${again.body.data.id}/release`);
+  });
+
+  it("maintenance only starts on available units and only ends on units in maintenance", async () => {
+    const free = await unitWith("AVAILABLE");
+    const end = await admin.post(`/equipment/${free.id}/maintenance`, { start: false });
+    assert.equal(end.status, 409, "ending maintenance on an available unit is refused");
+    const busy = await unitWith("MAINTENANCE");
+    if (busy) assert.equal((await admin.post(`/equipment/${busy.id}/maintenance`, { start: true, reason: "again" })).status, 409);
+  });
+
+  it("equipment cannot be reserved for a ward in another hospital", async () => {
+    const free = await unitWith("AVAILABLE");
+    const r = await equipment.post(`/equipment/${free.id}/reserve`, { startsAt: new Date(Date.now() + 3600e3).toISOString(), endsAt: new Date(Date.now() + 7200e3).toISOString(), wardId: "00000000-0000-4000-8000-000000000000", requestRef: `EQW-${uid()}` });
+    assert.equal(r.status, 404);
+  });
+
+  it("checkout outside the reserved window is refused", async () => {
+    const free = await unitWith("AVAILABLE");
+    const r = await equipment.post(`/equipment/${free.id}/reserve`, { startsAt: new Date(Date.now() + 5 * 3600e3).toISOString(), endsAt: new Date(Date.now() + 6 * 3600e3).toISOString(), requestRef: `EQT-${uid()}` });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const c = await equipment.post(`/equipment-reservations/${r.body.data.id}/checkout`);
+    assert.equal(c.status, 422);
+    assert.ok(c.body.error.details.codes.includes("OUTSIDE_RESERVATION_WINDOW"));
+    await equipment.post(`/equipment-reservations/${r.body.data.id}/cancel`);
+  });
+
+  it("transport can only be booked for an authorized discharge", async () => {
+    const { body } = await discharge.get("/discharge");
+    const pending = body.discharges.find((d) => d.status === "PENDING_CLINICIAN");
+    const r = await discharge.post(`/discharge/${pending.id}/transport`, { mode: "TAXI_VOUCHER" });
+    assert.equal(r.status, 409);
+  });
+
+  it("listing executions does not run workflows for a read-only role", async () => {
+    assert.equal((await auditor.get("/agents/executions")).status, 200);
+    assert.equal((await auditor.post("/agents/recover")).status, 403);
   });
 });
