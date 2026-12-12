@@ -104,6 +104,9 @@ async function session(email) {
   await bc.page.selectOption("dialog select >> nth=0", "BED_ASSIGNMENT");
   await bc.page.click("dialog button:has-text('Start workflow')");
   await bc.page.waitForURL(/\/agents\/[0-9a-f-]{36}/, { timeout: 20000 });
+  // The app navigates client-side and the success toast also says "AWAITING APPROVAL",
+  // so wait for the execution page itself (its dependency graph) before checking.
+  await bc.page.waitForSelector("svg[aria-label='Task dependency graph']", { timeout: 20000 }).catch(() => {});
   await bc.page.waitForSelector("text=AWAITING APPROVAL");
   const url = bc.page.url();
   check("approval flow: workflow reaches AWAITING_APPROVAL with dependency graph", (await bc.page.locator("svg[aria-label='Task dependency graph']").count()) === 1);
