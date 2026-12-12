@@ -83,9 +83,12 @@ async function execute(ctx, action, o) {
       return { ok: true, status, verification: vr, data };
     });
   } catch (e) {
-    if (pgCode(e) === "23505") {
-      await audit(null, ctx, { action: `${auditAction}.blocked`, entityType, entityId: action.params?.bedId ?? action.params?.equipmentId ?? action.params?.shiftId ?? null, outcome: "CONFLICT", details: { reason: "unique_constraint", constraint: e?.cause?.constraint ?? e?.constraint } });
-      return { ok: false, status: "REJECTED", conflict: true, verification: null, codes: ["UNIQUE_CONSTRAINT_CONFLICT"] };
+    // 23505: unique index (one active hold per bed, idempotency keys). 23P01: exclusion constraint (overlapping
+    // shift or equipment booking). Either means another request won the race.
+    if (pgCode(e) === "23505" || pgCode(e) === "23P01") {
+      const reason = pgCode(e) === "23P01" ? "overlap_constraint" : "unique_constraint";
+      await audit(null, ctx, { action: `${auditAction}.blocked`, entityType, entityId: action.params?.bedId ?? action.params?.equipmentId ?? action.params?.shiftId ?? null, outcome: "CONFLICT", details: { reason, constraint: e?.cause?.constraint ?? e?.constraint } });
+      return { ok: false, status: "REJECTED", conflict: true, verification: null, codes: [pgCode(e) === "23P01" ? "OVERLAP_CONSTRAINT_CONFLICT" : "UNIQUE_CONSTRAINT_CONFLICT"] };
     }
     throw e;
   }

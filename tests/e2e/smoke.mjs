@@ -1,6 +1,7 @@
-// Browser smoke/e2e test (Playwright). Not a project dependency: run with
-//   npm i -D playwright && npx playwright install chromium
-//   BASE_URL=http://127.0.0.1:3111 node tests/e2e/smoke.mjs
+// Browser smoke/e2e test (Playwright, a dev dependency). Needs a server started in demo mode
+// (MEDFLOW_DEMO_MODE=true, MEDFLOW_AUTO_SEED=true). Run with:
+//   npx playwright install chromium
+//   BASE_URL=http://127.0.0.1:3111 npm run test:e2e
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 

@@ -1,0 +1,10 @@
+# Keep local builds, dependencies, secrets and git history out of the image build context.
+node_modules
+.next
+.git
+.env
+.env.*
+!.env.example
+npm-debug.log*
+tests/e2e/screenshots
+coverage

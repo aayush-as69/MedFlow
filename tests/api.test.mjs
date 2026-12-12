@@ -40,6 +40,13 @@ describe("authentication & session", () => {
     const res = await fetch(`${BASE}/api/auth/logout`, { method: "POST" });
     assert.equal(res.status, 403);
   });
+  it("sends a content security policy and HSTS in production builds", async () => {
+    const res = await fetch(`${BASE}/login`);
+    const csp = res.headers.get("content-security-policy") ?? "";
+    assert.match(csp, /default-src 'self'/);
+    assert.match(csp, /frame-ancestors 'none'/);
+    assert.match(res.headers.get("strict-transport-security") ?? "", /max-age=\d+/);
+  });
   it("sets an httpOnly SameSite=Strict session cookie", async () => {
     const res = await fetch(`${BASE}/api/auth/login`, { method: "POST", headers: { "content-type": "application/json", "x-medflow-csrf": "1" }, body: JSON.stringify({ email: USERS.auditor, password: "medflow-demo" }) });
     const c = res.headers.get("set-cookie");
@@ -515,6 +522,26 @@ describe("state rules from the code review", () => {
     const pending = body.discharges.find((d) => d.status === "PENDING_CLINICIAN");
     const r = await discharge.post(`/discharge/${pending.id}/transport`, { mode: "TAXI_VOUCHER" });
     assert.equal(r.status, 409);
+  });
+
+  it("the database refuses overlapping shifts and equipment bookings even without the app check", async () => {
+    const pool = dbPool();
+    const { rows: [sh] } = await pool.query("select hospital_id, ward_id, staff_id from staff_shifts where status = 'ASSIGNED' and staff_id is not null limit 1");
+    const at = "now() + interval '400 days'";
+    await pool.query(`insert into staff_shifts(hospital_id,ward_id,staff_id,status,starts_at,ends_at) values($1,$2,$3,'ASSIGNED',${at},${at} + interval '8 hours')`, [sh.hospital_id, sh.ward_id, sh.staff_id]);
+    await assert.rejects(
+      pool.query(`insert into staff_shifts(hospital_id,ward_id,staff_id,status,starts_at,ends_at) values($1,$2,$3,'ASSIGNED',${at} + interval '4 hours',${at} + interval '12 hours')`, [sh.hospital_id, sh.ward_id, sh.staff_id]),
+      /staff_shifts_no_overlap_excl/,
+    );
+    const { rows: [eq] } = await pool.query("select id, hospital_id from equipment limit 1");
+    await pool.query(`insert into equipment_reservations(hospital_id,equipment_id,request_ref,starts_at,ends_at) values($1,$2,'OVL-A',${at},${at} + interval '2 hours')`, [eq.hospital_id, eq.id]);
+    await assert.rejects(
+      pool.query(`insert into equipment_reservations(hospital_id,equipment_id,request_ref,starts_at,ends_at) values($1,$2,'OVL-B',${at} + interval '1 hour',${at} + interval '3 hours')`, [eq.hospital_id, eq.id]),
+      /equipment_reservations_no_overlap_excl/,
+    );
+    await pool.query(`delete from staff_shifts where starts_at > now() + interval '399 days'`);
+    await pool.query(`delete from equipment_reservations where request_ref like 'OVL-%'`);
+    await pool.end();
   });
 
   it("listing executions does not run workflows for a read-only role", async () => {
