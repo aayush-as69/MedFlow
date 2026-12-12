@@ -11,7 +11,7 @@ import {
   systemSettings,
   users,
 } from "../db/schema";
-import { DEFAULT_SETTINGS } from "./constants";
+import { DEFAULT_SETTINGS, checkSettingValue } from "./constants";
 
 /* ------------------------------------------------------------------ errors */
 export class ApiError extends Error {
@@ -79,9 +79,14 @@ export async function raiseNotification(executor, hospitalId, n) {
 export async function getSettings(hospitalId, executor) {
   const rows = await (executor ?? db).select().from(systemSettings).where(eq(systemSettings.hospitalId, hospitalId));
   const out = { ...DEFAULT_SETTINGS };
-  for (const r of rows) out[r.key] = r.value;
+  // A value saved before the current limits existed (or written straight to the table) falls back to the default.
+  for (const r of rows) if (r.key in DEFAULT_SETTINGS && !checkSettingValue(r.key, r.value, { isDemo: true })) out[r.key] = r.value;
   return out;
 }
+
+// Demo mode publishes a shared password for the synthetic demo users, so it is off unless explicitly turned on.
+export const demoModeOn = () => process.env.MEDFLOW_DEMO_MODE === "true";
+export const autoSeedOn = () => process.env.MEDFLOW_AUTO_SEED === "true";
 
 /* --------------------------------------------------------------- passwords */
 export function hashPassword(password) {

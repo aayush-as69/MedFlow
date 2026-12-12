@@ -39,13 +39,26 @@ function errorResponse(e, requestId) {
   return NextResponse.json({ error: { code: "INTERNAL_ERROR", message: "Unexpected server error", requestId } }, { status: 500 });
 }
 
+// The left-most X-Forwarded-For entry is whatever the client typed, so it is never used. Behind N trusted reverse
+// proxies (TRUST_PROXY=N, e.g. 1 on Render or behind one nginx) each proxy appends the address it saw, so the
+// entry N places from the right is the real client. Without TRUST_PROXY the server is assumed to face clients
+// directly; Next.js then fills the header with the socket address only when the client did not send one, so the
+// value is best effort and nothing that matters for security keys on it alone.
+export function clientIp(req, trustProxy = process.env.TRUST_PROXY) {
+  const hops = Math.max(parseInt(trustProxy ?? "0", 10) || 0, 0);
+  const list = (req.headers.get("x-forwarded-for") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+  if (!list.length) return "local";
+  if (hops > 0) return list[Math.max(list.length - hops, 0)];
+  return list[list.length - 1];
+}
+
 export async function dispatch(req, paramsPromise) {
   const started = Date.now();
   const requestId = crypto.randomUUID();
   const { path = [] } = await paramsPromise;
   const pathname = "/" + path.join("/");
   const method = req.method;
-  const ip = (req.headers.get("x-forwarded-for") ?? "local").split(",")[0].trim();
+  const ip = clientIp(req);
   let user = null;
   try {
     const found = routes.find((r) => r.method === method && r.re.test(pathname));

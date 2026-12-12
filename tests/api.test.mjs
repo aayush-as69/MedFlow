@@ -48,6 +48,55 @@ describe("authentication & session", () => {
   });
 });
 
+const rawLogin = (email, password, headers = {}) =>
+  fetch(`${BASE}/api/auth/login`, { method: "POST", headers: { "content-type": "application/json", "x-medflow-csrf": "1", ...headers }, body: JSON.stringify({ email, password }) });
+
+describe("login hardening", () => {
+  it("parallel wrong passwords cannot slip past the lockout", async () => {
+    const email = `lock-${uid()}@demo.medflow.test`.toLowerCase();
+    const password = "Correct-horse-1";
+    const made = await admin.post("/admin/users", { email, displayName: "Lockout test", role: "auditor", password });
+    assert.equal(made.status, 200, JSON.stringify(made.body));
+    const wrong = await Promise.all(Array.from({ length: 6 }, () => rawLogin(email, "not-the-password")));
+    assert.ok(wrong.every((r) => r.status === 401));
+    const right = await rawLogin(email, password);
+    assert.equal(right.status, 401, "the account is locked after five failures even when they arrive together");
+  });
+  it("a spoofed X-Forwarded-For does not reset the per-account limit", async () => {
+    const email = `rl-${uid()}@demo.medflow.test`.toLowerCase();
+    const codes = [];
+    for (let i = 0; i < 10; i++) codes.push((await rawLogin(email, "x", { "x-forwarded-for": `203.0.113.${i}` })).status);
+    assert.ok(codes.includes(429), `expected a 429 among ${codes.join(",")}`);
+  });
+});
+
+describe("settings limits", () => {
+  it("rejects values that would switch safety rules off", async () => {
+    for (const [key, value] of [
+      ["retention.audit_days", 0],
+      ["retention.audit_days", 30],
+      ["security.session_hours", 0],
+      ["workflow.min_confidence", 2],
+      ["workflow.max_attempts", 0],
+      ["transfer.required_approvals", []],
+      ["transfer.required_approvals", ["ANYONE"]],
+      ["agent.llm_provider", "other"],
+    ]) {
+      const r = await admin.put("/admin/settings", { key, value });
+      assert.equal(r.status, 400, `${key}=${JSON.stringify(value)} should be rejected`);
+    }
+    const ok = await admin.put("/admin/settings", { key: "retention.audit_days", value: 400 });
+    assert.equal(ok.status, 200);
+    await admin.put("/admin/settings", { key: "retention.audit_days", value: 2555 });
+  });
+  it("retention never removes audit history younger than a year", async () => {
+    const r = await admin.post("/admin/retention/run");
+    assert.equal(r.status, 200);
+    assert.equal(r.body.auditEventsDeleted, 0);
+    assert.ok((await auditor.get("/audit")).body.events.length > 0);
+  });
+});
+
 describe("authorization (server-side RBAC)", () => {
   it("auditor cannot reserve a bed", async () => {
     const bed = await firstFreeBed();

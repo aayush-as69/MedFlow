@@ -3,7 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import { db } from "../db";
 import * as S from "../db/schema";
 import { DEMO_PASSWORD, PERMISSIONS, ROLES } from "./constants";
-import { hashPassword } from "./core";
+import { autoSeedOn, hashPassword } from "./core";
 import { scanAlerts } from "./alerts";
 
 export const DEMO_HOSPITAL_CODE = "MFD-DEMO";
@@ -224,7 +224,7 @@ async function seedTx({ reset }) {
 let seeding = null;
 export async function ensureSeeded() {
   const [{ n }] = (await db.execute(sql`select count(*)::int as n from hospitals`)).rows.map((r) => ({ n: r.n }));
-  if (n > 0 || process.env.MEDFLOW_AUTO_SEED === "false") return false;
+  if (n > 0 || !autoSeedOn()) return false;
   seeding ??= seedDemo().finally(() => { seeding = null; });
   await seeding;
   return true;
