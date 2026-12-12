@@ -22,7 +22,7 @@ Browser (Next.js App Router, JSX, TanStack Query, RHF+Zod, Recharts)
    │        └─ Supervisor ─► Bed | Staff | Equipment | Transfer | Discharge | Ops agents (read-only tools)
    └─ Metrics (single source for dashboard, analytics and the Ops agent)
    ▼
-PostgreSQL (Drizzle schema, 40 tables, partial unique indexes, check constraints)
+PostgreSQL (Drizzle schema, 32 tables, partial unique indexes, check constraints)
 ```
 Details: [`ARCHITECTURE.md`](ARCHITECTURE.md), [`AGENTS.md`](AGENTS.md), [`VERIFICATION.md`](VERIFICATION.md).
 
@@ -42,29 +42,31 @@ Next.js 16 (App Router), React 19, Tailwind CSS 4, TanStack Query, React Hook Fo
 
 ## Setup
 ```bash
-cp .env.example .env              # set DATABASE_URL
+cp .env.example .env              # set DATABASE_URL; set MEDFLOW_DEMO_MODE/MEDFLOW_AUTO_SEED=true for the demo
 npm ci
-npx drizzle-kit push --force      # or apply drizzle/0000_medflow_initial.sql
+npm run db:migrate                # applies the versioned SQL migrations in ./drizzle
 npm run build && npm run start    # or: npm run dev
 ```
-Docker: `docker compose up --build` (app on :3000, Postgres included). The first request seeds the synthetic demo hospital unless `MEDFLOW_AUTO_SEED=false`.
+Docker: `docker compose up --build` (app on :3000, Postgres included). The compose file is a local demo stack: it turns on demo mode and auto-seeding, and the container runs `drizzle-kit migrate` before starting. Demo mode is off everywhere else unless set to exactly `true`.
 
 ### Environment variables
-See `.env.example`: `DATABASE_URL`, `MEDFLOW_AUTO_SEED`, `MEDFLOW_DEMO_MODE`, `GEMINI_API_KEY`/`GEMINI_MODEL`, `OPENAI_API_KEY`/`OPENAI_MODEL`, optional token price overrides.
+See `.env.example`: `DATABASE_URL`, `MEDFLOW_AUTO_SEED`, `MEDFLOW_DEMO_MODE` (both off unless `true`), `TRUST_PROXY` (number of reverse proxies in front of the app), `COOKIE_SECURE`, `GEMINI_API_KEY`/`GEMINI_MODEL`, `OPENAI_API_KEY`/`OPENAI_MODEL`, optional token price overrides.
 
 ## Demo
-Sign in at `/login` (demo accounts are listed on the page; shared password `medflow-demo`, synthetic only). Admin → **Demo Lab** runs scenarios A–E and shows observed steps. See [`DEMO.md`](DEMO.md).
+With demo mode on, sign in at `/login` (demo accounts are listed on the page; shared password `medflow-demo`, synthetic only). Admin → **Demo Lab** runs scenarios A–E and shows observed steps. See [`DEMO.md`](DEMO.md).
 
 ## Testing
 ```bash
-BASE_URL=http://127.0.0.1:3111 node --test tests/api.test.mjs   # API/authz/concurrency/workflows (47 tests)
-BASE_URL=http://127.0.0.1:3111 node tests/eval.mjs              # agent evaluation metrics
-node tests/e2e/smoke.mjs                                        # Playwright browser checks
+npm run lint && npm run typecheck && npm test   # lint, generated route types, unit tests (no server needed)
+# against a server started with MEDFLOW_DEMO_MODE=true MEDFLOW_AUTO_SEED=true:
+BASE_URL=http://127.0.0.1:3111 npm run test:api   # API/authz/concurrency/workflows
+BASE_URL=http://127.0.0.1:3111 npm run test:eval  # agent evaluation metrics
+BASE_URL=http://127.0.0.1:3111 npm run test:e2e   # Playwright browser checks (npx playwright install chromium first)
 ```
 Results from real runs are in [`TESTING.md`](TESTING.md).
 
 ## Screenshots
-`docs/screenshots/` — dashboard (light/dark), beds, agent monitor, execution detail, analytics (captured by the Playwright run).
+Not committed. `npm run test:e2e` writes dashboard, beds, agent monitor, execution and analytics screenshots to `SHOTS_DIR` (default `/tmp/medflow-shots`).
 
 ## Security boundaries & known limitations
-See [`SECURITY.md`](SECURITY.md) and [`LIMITATIONS.md`](LIMITATIONS.md). Key ones: no durable external worker or Redis, in-memory rate limiting, agents are deterministic rule engines (LLM only writes untrusted narrative text), no formal security assessment.
+See [`SECURITY.md`](SECURITY.md) and [`LIMITATIONS.md`](LIMITATIONS.md). Key ones: no durable external worker or Redis (recovery runs when `POST /api/agents/recover` is called), in-memory rate limiting, agents are deterministic rule engines (LLM only writes untrusted narrative text), no formal security assessment.

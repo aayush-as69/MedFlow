@@ -2,6 +2,8 @@
 
 Base path `/api`. JSON in/out. Non-GET requests need header `x-medflow-csrf: 1`. Optional `Idempotency-Key` on reservation, transfer and workflow creation. Errors: `{ "error": { "code", "message", "details", "requestId" } }`. Verification failures return **409** (conflict), **404** (unknown subject) or **422** with `details.verification` and `details.codes`.
 
+Manual actions that need a second person's approval (bed assignment while `bed.require_assignment_approval` is on, shifts that need supervisor approval) return **202** `{ status: "AWAITING_APPROVAL", approvalRequest: { id, requiredPermission } }`. Repeating the request reuses the pending approval. A different user holding the required permission decides it with `POST /approvals/:id/decide`; on approval the action is committed and verified again, and the decision response includes `commit`.
+
 | Method & path | Permission |
 |---|---|
 | POST `/auth/login`, POST `/auth/logout`, GET `/auth/me`, GET `/demo/status` | public / session |
@@ -23,4 +25,4 @@ Base path `/api`. JSON in/out. Non-GET requests need header `x-medflow-csrf: 1`.
 | POST `/demo/reset`, GET `/demo/scenarios`, POST `/demo/scenarios/:A-E` | demo:manage (demo hospital only) |
 | GET `/health` (outside the router) | public |
 
-Start a workflow: `POST /agents/executions {kind?, requestText?, params, faults?}`. Kinds: `BED_ASSIGNMENT, EQUIPMENT_ALLOCATION, STAFF_COVERAGE, TRANSFER_COORDINATION, DISCHARGE_COMPLETION, OPS_REVIEW`. Without `kind`, the supervisor interprets `requestText` by keywords.
+Start a workflow: `POST /agents/executions {kind?, requestText?, params, faults?}`. Kinds: `BED_ASSIGNMENT, EQUIPMENT_ALLOCATION, STAFF_COVERAGE, TRANSFER_COORDINATION, DISCHARGE_COMPLETION, OPS_REVIEW`. Without `kind`, the supervisor interprets `requestText` by keywords (the kind with the most matching words wins; equipment and staffing words outrank the generic "bed/ward").
