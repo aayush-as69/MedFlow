@@ -4,7 +4,7 @@ Demo mode is off by default. Start the app with `MEDFLOW_AUTO_SEED=true` and `ME
 
 Demo hospital `MFD-DEMO` ("SYNTHETIC DEMO DATA") is created on first request (6 wards, 68 beds (67 active), 14 staff, 29 equipment units, 6 transfers, 6 discharge cases, deliberate bottlenecks). No patient names or identifiers exist; cases use opaque references such as `DC-1004`. Admin → Demo Lab → *Reset demo data* recreates it deterministically (relative to the current time).
 
-Accounts (password `medflow-demo`): admin@, beds@, nursing@, equipment@, transfers@, discharge@, auditor@`demo.medflow.test`.
+Accounts, one per role: admin@, beds@, nursing@, equipment@, transfers@, discharge@, auditor@`demo.medflow.test`. They share one synthetic demo password, which the sign-in page shows (with a click-to-fill button per role) only while demo mode is on.
 
 ## Scenarios (Demo Lab, or `POST /api/demo/scenarios/{A..E}`)
 - **A – Double bed reservation:** two users reserve one bed concurrently → exactly one commit, the other gets a conflict (409), both attempts audited; the winner is released afterwards so the scenario is repeatable.

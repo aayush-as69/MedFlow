@@ -16,6 +16,9 @@ BASE_URL=http://127.0.0.1:3111 npm run test:e2e
 ```
 Each server suite begins by resetting the demo hospital, so the server must run in demo mode. Because the login rate limiter is real, running suites back-to-back within a minute can produce 429s.
 
+## CI
+`.github/workflows/ci.yml` runs the same sequence on GitHub Actions for every push and pull request (Node 22, PostgreSQL 16 service, `MEDFLOW_DEMO_MODE` and `MEDFLOW_AUTO_SEED` set to `true`), including a check that `drizzle-kit generate` reports no schema drift and the Playwright smoke test. The numbers below are from local runs; see the repository's Actions tab for CI results.
+
 ## Results (last run, after the code-review fixes)
 | Suite | Result |
 |---|---|
@@ -49,4 +52,4 @@ Authentication (bad credentials, cookie flags, CSRF header, security headers, pa
 Caveat: small hand-labelled set whose cases were written alongside the rules; these are regression checks, not evidence of real-world accuracy. Cost and LLM behaviour are untested with live providers.
 
 ## Not covered
-Load/performance tests, real LLM providers, multi-instance behaviour, screen-reader testing, process-kill recovery (interruption is simulated via fault injection). The CI workflow has not run on GitHub yet.
+Load/performance tests, real LLM providers, multi-instance behaviour, screen-reader testing, process-kill recovery (interruption is simulated via fault injection).

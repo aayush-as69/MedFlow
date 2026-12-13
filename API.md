@@ -1,6 +1,6 @@
 # API
 
-Base path `/api`. JSON in/out. Non-GET requests need header `x-medflow-csrf: 1`. Optional `Idempotency-Key` on reservation, transfer and workflow creation. Errors: `{ "error": { "code", "message", "details", "requestId" } }`. Verification failures return **409** (conflict), **404** (unknown subject) or **422** with `details.verification` and `details.codes`.
+Base path `/api`. JSON in/out. Authentication is the httpOnly `medflow_session` cookie set by `POST /auth/login`. Path ids must be UUIDs, bodies are limited to 200 KB, and each client address is limited to 600 requests per minute (login: 8 attempts per minute per email and 30 per address). Non-GET requests need header `x-medflow-csrf: 1`. Optional `Idempotency-Key` on reservation, transfer and workflow creation. Errors: `{ "error": { "code", "message", "details", "requestId" } }`. Verification failures return **409** (conflict), **404** (unknown subject) or **422** with `details.verification` and `details.codes`.
 
 Manual actions that need a second person's approval (bed assignment while `bed.require_assignment_approval` is on, shifts that need supervisor approval) return **202** `{ status: "AWAITING_APPROVAL", approvalRequest: { id, requiredPermission } }`. Repeating the request reuses the pending approval. A different user holding the required permission decides it with `POST /approvals/:id/decide`; on approval the action is committed and verified again, and the decision response includes `commit`.
 
@@ -22,7 +22,7 @@ Manual actions that need a second person's approval (bed assignment while `bed.r
 | GET `/analytics` | analytics:read |
 | GET/POST `/admin/users`, PATCH `/admin/users/:id`, GET `/admin/roles` | users:manage |
 | GET/PUT `/admin/settings`, POST `/admin/retention/run` | settings:manage |
-| POST `/demo/reset`, GET `/demo/scenarios`, POST `/demo/scenarios/:A-E` | demo:manage (demo hospital only) |
+| GET `/demo/scenarios` · POST `/demo/reset` · POST `/demo/scenarios/:A-E` | demo:manage (reset and run only for the demo hospital while demo mode is on) |
 | GET `/health` (outside the router) | public |
 
 Start a workflow: `POST /agents/executions {kind?, requestText?, params, faults?}`. Kinds: `BED_ASSIGNMENT, EQUIPMENT_ALLOCATION, STAFF_COVERAGE, TRANSFER_COORDINATION, DISCHARGE_COMPLETION, OPS_REVIEW`. Without `kind`, the supervisor interprets `requestText` by keywords (the kind with the most matching words wins; equipment and staffing words outrank the generic "bed/ward").

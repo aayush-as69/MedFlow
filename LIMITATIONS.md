@@ -11,7 +11,6 @@ This list is deliberately explicit. Items marked **NOT DELIVERED** were requeste
 | LangGraph | Custom state machine (`src/server/workflow.js`) | Python library |
 | OpenTelemetry | Structured JSON request logs (request id, user, latency) only; no traces/metrics export | Not implemented |
 | Pytest | Node `node:test` integration tests + Playwright script | Python not used |
-| GitHub Actions | Workflow file provided (`.github/workflows/ci.yml`); every step was run locally, but the workflow itself has not run on GitHub yet | No GitHub runner here |
 | Secrets manager, TLS termination | Env vars only; TLS expected at a reverse proxy; `Secure` cookie set when served over HTTPS | Deployment-specific |
 | Secure file handling | The app accepts no file uploads, so there is nothing to handle | n/a |
 
